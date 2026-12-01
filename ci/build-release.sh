@@ -23,7 +23,7 @@ then
 	exit 1
 fi
 
-set -e
+set -e -o pipefail
 
 platforms="linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64"
 
@@ -76,8 +76,10 @@ do
 	goarch=${platform#*/}
 	name=willow-$version-$goos-$goarch
 
-	mkdir -p "$work/archive/$name"
-	cp "$work/build/$goos-$goarch"/* COPYING README.md "$work/archive/$name/"
+	# With modes that do not depend on the umask of whoever builds.
+	install -d -m 755 "$work/archive" "$work/archive/$name"
+	install -m 755 "$work/build/$goos-$goarch"/* "$work/archive/$name/"
+	install -m 644 COPYING README.md "$work/archive/$name/"
 	find "$work/archive/$name" -exec touch -d "$commitTime" {} +
 
 	if test "$goos" = windows

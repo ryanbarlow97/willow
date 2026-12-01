@@ -6,7 +6,6 @@
 /Makefile text eol=lf
 /go.mod text eol=lf
 /go.sum text eol=lf
-CODE_OF_CONDUCT.md -whitespace
 COPYING -whitespace
 # Built by web/scripts/build.mjs: not for reading or reviewing by hand.
 /Documentation/assets/docs.js -whitespace linguist-generated

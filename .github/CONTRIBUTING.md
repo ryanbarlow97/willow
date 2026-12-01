@@ -24,7 +24,4 @@ In short:
 Issues that are security relevant are reported privately, never in a public
 issue or pull request: see [SECURITY.md](../SECURITY.md).
 
-Everyone taking part is expected to follow the
-[code of conduct](../CODE_OF_CONDUCT.md).
-
 Your friendly Willow community!

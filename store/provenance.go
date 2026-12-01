@@ -340,7 +340,7 @@ func (s *Store) statusOf(o *Output, memo map[int64]*Output, depth int) {
 			if errors.As(err, &we) && we.Code == "not_found" {
 				continue // not a recorded output: external data
 			}
-			set(OutputUnvalidated, "the record of an input to this output is damaged; an administrator should run willow verify")
+			set(OutputUnvalidated, "the record of an input to this output is damaged; an administrator should run "+s.program+" verify")
 			return
 		}
 		var latest string

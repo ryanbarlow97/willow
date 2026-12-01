@@ -85,9 +85,20 @@ func TestLostSecretKey(t *testing.T) {
 	}
 	for _, cmd := range []string{"verify", "serve", "user unlock"} {
 		err := run("willow", cmd, []string{"--data", dir, "--username", "alice"})
-		if err == nil || !strings.Contains(err.Error(), "reset-2fa --all") {
+		if err == nil || !strings.Contains(err.Error(), "'willow user reset-2fa --all'") {
 			t.Fatalf("%s without the key: %v", cmd, err)
 		}
+	}
+	// A server built on Willow tells its administrators to run its own
+	// command: they may not have willow installed.
+	if err := Run("grove", []string{"verify", "--data", dir}); err == nil || !strings.Contains(err.Error(), "'grove user reset-2fa --all'") {
+		t.Fatalf("verify as grove without the key: %v", err)
+	}
+	if s, err := Open("grove", dir, ""); err == nil || !strings.Contains(err.Error(), "'grove user reset-2fa --all'") {
+		if s != nil {
+			s.Close()
+		}
+		t.Fatalf("Open as grove without the key: %v", err)
 	}
 	if err := run("willow", "verify", []string{"--data", dir, "--secret-key", moved}); err != nil {
 		t.Fatalf("verify with --secret-key: %v", err)

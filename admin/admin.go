@@ -139,7 +139,7 @@ func Open(prog, dir, keyFile string, opts ...store.Option) (*store.Store, error)
 	if keyFile == "" {
 		keyFile = filepath.Join(dir, store.SecretKeyName)
 	}
-	return store.OpenExisting(dir, append([]store.Option{store.SecretKeyFile(keyFile)}, opts...)...)
+	return store.OpenExisting(dir, append([]store.Option{store.SecretKeyFile(keyFile), store.CommandName(prog)}, opts...)...)
 }
 
 func noRepository(prog, dir string) error {
@@ -280,7 +280,7 @@ func run(prog, cmd string, args []string) error {
 	if cmd != "init" {
 		openRepo = store.OpenExisting // never create a repository by accident
 	}
-	opts := []store.Option{store.SecretKeyFile(*keyPath)}
+	opts := []store.Option{store.SecretKeyFile(*keyPath), store.CommandName(prog)}
 	if cmd == "user reset-2fa" {
 		// Deleting two-factor secrets needs no key, so this is the way back
 		// from a lost one.
@@ -536,7 +536,7 @@ func logRequests(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		h.ServeHTTP(w, r)
-		if !strings.HasPrefix(r.URL.Path, "/static/") {
+		if !strings.HasPrefix(r.URL.Path, "/docs/assets/") {
 			log.Printf("%s %s %s", r.Method, r.URL.Path, time.Since(start).Round(time.Millisecond))
 		}
 	})

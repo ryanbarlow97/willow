@@ -55,7 +55,7 @@ func foldKey(s string) string {
 // and the others lose theirs (and sign in by user name), with an audit
 // event each; nothing is merged. It returns one line per address dropped,
 // for the caller to report.
-func reconcileEmailKeys(db *sql.DB) ([]string, error) {
+func reconcileEmailKeys(db *sql.DB, program string) ([]string, error) {
 	var n int
 	if err := db.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('users', 'audit')").Scan(&n); err != nil || n < 2 {
 		return nil, err // a new repository: the schema creates the column
@@ -126,8 +126,8 @@ func reconcileEmailKeys(db *sql.DB) ([]string, error) {
 			"reason": "another account already has this address; email addresses are unique ignoring case"}); err != nil {
 			return nil, err
 		}
-		report = append(report, fmt.Sprintf("%s's email address %s is the same address as %s's (%s), so %s no longer has one; set a new one with 'willow user set-email'",
-			d.name, d.email, o.name, o.email, d.name))
+		report = append(report, fmt.Sprintf("%s's email address %s is the same address as %s's (%s), so %s no longer has one; set a new one with '%s user set-email'",
+			d.name, d.email, o.name, o.email, d.name, program))
 	}
 	// Clear the stale keys first, so a key moving between rows never
 	// collides with one not yet updated.

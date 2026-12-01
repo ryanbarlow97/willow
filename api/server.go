@@ -182,7 +182,7 @@ func (s *Server) Handler() http.Handler {
 // keys, as git hosts do; a password only ever signs records.
 func (s *Server) passwordLogin(w http.ResponseWriter, r *http.Request) {
 	WriteError(w, &core.Error{Code: "gone", Status: http.StatusGone,
-		Message: "wlw no longer signs in with a password: ask an administrator to register your SSH key (willow user add-key), or add it in Grove under Settings, SSH keys, and run 'wlw login' again"})
+		Message: "wlw no longer signs in with a password: ask an administrator to register your SSH key, or add it in Grove under Settings, SSH keys, and run 'wlw login' again"})
 }
 
 type ChallengeResponse struct {

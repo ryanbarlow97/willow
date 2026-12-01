@@ -22,34 +22,38 @@ record or an audit event that ships has to be supported for good. It
 is much cheaper to agree on the shape of a change before the code
 exists.
 
-## Make separate commits for logically separate changes
+## Make one pull request for one logical change
 
-Give each commit one purpose, and make the project build and pass its
-tests at every commit, so that a later `git bisect` lands on something
-meaningful. A bug fix and the refactoring that made it easy are two
-commits; so are a new option and an unrelated clean-up you noticed on
-the way.
+A pull request is merged as a single commit on `main`: its commits are
+squashed, and history there is linear, one commit for each pull
+request. So give each pull request one purpose. A bug fix and the
+refactoring that made it easy are two pull requests; so are a new
+option and an unrelated clean-up you noticed on the way.
 
-Do not mix whitespace or formatting changes into a commit that
-changes behaviour. Run `git diff --check` before committing: the
+Inside a pull request, commit as suits the work. Separate commits
+that each do one thing make a large change easier to review, but they
+do not survive the merge, so do not spend effort polishing them.
+
+Do not mix whitespace or formatting changes into a change of
+behaviour. Run `git diff --check` before committing: the
 `check-whitespace` workflow runs the same check on every commit of a
 pull request, and `gofmt` decides how the Go source is laid out.
 
 ## Describe your changes well
 
-The commit message is the record of the change. The pull request page
-is not: it is not in the repository, and whoever reads the history in
-five years will not see it.
+The title and description of the pull request become the message of
+the commit on `main`. They are the record of the change: write them
+for whoever reads the history in five years, not as a note to the
+reviewer.
 
-The first line is a short summary of what the commit does, 50
-characters or so, prefixed with the area it touches and a colon, with
-no full stop:
+The title is a short summary of what the change does, 50 characters or
+so, prefixed with the area it touches and a colon, with no full stop:
 
     wlw update: keep the local file when the server deleted it
 
 Areas are command names (`wlw commit`, `willow serve`), packages
-(`store`, `api`, `diff`) or `doc` for the documentation. After a blank
-line, the body explains, in this order:
+(`store`, `api`, `diff`) or `doc` for the documentation. The
+description explains, in this order:
 
  - the problem: what is wrong with the current code, or what a user
    cannot do, described as it is observed;
@@ -62,14 +66,12 @@ line, the body explains, in this order:
 Describe the current state in the present tense ("the lock is released
 before the manifest is saved") and give orders to the code base to
 change it ("save the manifest first"), instead of "this patch saves"
-or "I changed". Wrap the body at 72 columns.
+or "I changed".
 
-When a commit fixes an issue, say so in the body with `Fixes #123`.
-
-For a single-commit pull request, leave the pull request description
-empty: GitHub fills it from the commit message, which should already
-say everything. For a series, the description says what the series as
-a whole achieves and how the commits divide the work.
+When a change fixes an issue, say so in the description with
+`Fixes #123`. Keep the description current as the pull request
+changes: what is merged is what it says at the end, not what it said
+when you opened it.
 
 ## Test and document your change
 
@@ -82,7 +84,7 @@ Run the whole suite before you push:
    including what it refuses.
  - A change to what a command does, or to a file format or an API
    request, comes with the change to its page under `Documentation/`
-   in the same commit. The pages are the reference users read at
+   in the same pull request. The pages are the reference users read at
    `/docs`; `go test ./Documentation/` checks that they render and
    that every link between them resolves.
 
@@ -143,7 +145,11 @@ author's name and address as the commit's author.
 Please use a known identity in the `Signed-off-by` trailer: the name
 you are known by, not a pseudonym the project cannot associate with a
 person. The trailer must name the commit's author; the `check-style`
-workflow checks that every commit of a pull request carries one.
+workflow checks that every commit of a pull request carries one
+(merge commits, such as the one GitHub makes when you update your
+branch from `main`, are not checked). The commits of the pull request,
+with their sign-offs, stay on its page as the record of who certified
+what.
 
 The license of the project is the GNU General Public License version
 2, in the file [COPYING](../COPYING). Do not submit code under any
@@ -153,20 +159,23 @@ license is compatible with it.
 ## Send your pull request
 
 Push your branch to your fork and open a pull request against `main`.
-Then:
+Nothing is pushed to `main` directly. Then:
 
  - wait for the checks. `CI` builds and tests on Linux, Windows and
    macOS, cross compiles for the other platforms and builds the
    reference; `check-whitespace` and `check-style` look at each
-   commit;
- - answer review comments in the pull request, and change the commits
-   themselves in response: amend or rebase so that each commit is
-   still one finished change, then force-push the branch. Do not add
-   "fix review comments" commits on top;
- - keep the branch on top of a recent `main` when asked; do not merge
-   `main` into it.
+   commit. All of them must pass;
+ - answer review comments in the pull request and push further
+   commits in response. Every conversation must be resolved before
+   the merge, and a new push dismisses an earlier approval, so the
+   change is approved as it finally stands;
+ - keep the branch up to date with `main`: it must contain the latest
+   `main` to be merged. Use the "Update branch" button on the pull
+   request, or rebase and force-push.
 
-A change is merged when a maintainer has reviewed it and the checks
-pass. The maintainer may ask for a change to be split, reworded or
-re-based, and may decline a change that does not fit the project even
-when the code is good; opening an issue first avoids that surprise.
+A change is merged, by squashing, when a code owner (see the file
+[CODEOWNERS](../CODEOWNERS)) has approved it, the checks pass and the
+branch is up to date. The maintainer may ask for a change to be split
+or reworded, and may decline a change that does not fit the project
+even when the code is good; opening an issue first avoids that
+surprise.

@@ -3,7 +3,10 @@
 # Check that every commit in a range carries a Signed-off-by trailer from its
 # author (see Documentation/SubmittingPatches.md). The range ends at the head
 # of the pull request, not at HEAD: in a pull request's checkout, HEAD is a
-# merge commit that GitHub made and nobody signed.
+# merge commit that GitHub made and nobody signed. Merge commits are not
+# checked: a branch must be up to date with main to be merged, and the
+# "Update branch" button brings it up to date with a merge commit that
+# GitHub writes and that cannot be signed off.
 #
 
 baseCommit=$1
@@ -25,7 +28,7 @@ do
 done
 
 missing=0
-for commit in $(git rev-list "${baseCommit}".."${headCommit}")
+for commit in $(git rev-list --no-merges "${baseCommit}".."${headCommit}")
 do
 	author=$(git log -1 --format='%an <%ae>' "${commit}")
 	if ! git log -1 --format='%(trailers:key=Signed-off-by,valueonly)' "${commit}" |

@@ -12,11 +12,11 @@ code and the documentation are written.
 
 In short:
 
-- Start from `main`, and make each commit one logical change that builds and
-  passes `make test` by itself.
-- Describe the problem and why the change is the right fix in the commit
-  message; the message is the record, not the pull request page.
-- Sign your work off (`git commit -s`): it certifies the
+- Start from `main`, and make each pull request one logical change that builds
+  and passes `make test`. It is merged as one commit.
+- Describe the problem and why the change is the right fix in the pull
+  request's title and description: they become the commit message.
+- Sign every commit off (`git commit -s`): it certifies the
   [Developer's Certificate of Origin](../Documentation/SubmittingPatches.md#sign-off).
 - A change to what a command does comes with its test and with the change to
   its page under `Documentation/`.

@@ -154,7 +154,7 @@ var icons = func() map[string]string {
 	var hex map[string]string
 	json.Unmarshal(b, &hex)
 	for name, h := range hex {
-		if n, err := strconv.ParseUint(h, 16, 32); err == nil {
+		if n, err := strconv.ParseUint(h, 16, 32); err == nil && n <= unicode.MaxRune {
 			m[name] = string(rune(n))
 		}
 	}

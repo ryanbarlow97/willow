@@ -1,6 +1,9 @@
 package core
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestNormPath(t *testing.T) {
 	ok := map[string]string{
@@ -32,5 +35,20 @@ func TestNormPath(t *testing.T) {
 func TestCanonicalDoesNotEscapeMacros(t *testing.T) {
 	if got := string(Canonical(map[string]string{"m": "&trt <x>"})); got != `{"m":"&trt <x>"}` {
 		t.Fatalf("got %s", got)
+	}
+}
+
+func TestIsHash(t *testing.T) {
+	h := HashBytes([]byte("adsl"))
+	if !IsHash(h) {
+		t.Fatalf("IsHash(%q) = false", h)
+	}
+	// IsHash is what stands between a caller's string and a file name in the
+	// blob store, so it must accept a digest and nothing around one.
+	for _, bad := range []string{"", h[:63], h + "0", h + "\n", "\n" + h[1:], strings.ToUpper(h),
+		"../" + h[3:], h[:32] + "/" + h[33:], h[:63] + "g", h[:63] + "\x00", h[:62] + "é"} {
+		if IsHash(bad) {
+			t.Errorf("IsHash(%q) = true", bad)
+		}
 	}
 }

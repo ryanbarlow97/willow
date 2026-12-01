@@ -462,11 +462,11 @@ type view struct {
 	Guides   []*Page
 	HomeLink *Link // a server's link back to its own interface
 	Version  string
-	Released string
+	Date     string // of the commit the program was built from; may be empty
 }
 
 func (s *Site) view(title string, p *Page) view {
-	v := view{Title: title, Page: p, Topics: s.topics, Drawer: drawerTopics(s.topics), HomeLink: s.home, Version: version.Version, Released: version.Released}
+	v := view{Title: title, Page: p, Topics: s.topics, Drawer: drawerTopics(s.topics), HomeLink: s.home, Version: version.Version, Date: version.Date}
 	for _, n := range s.order {
 		pg := s.pages[n]
 		if pg.Kind == "guide" {

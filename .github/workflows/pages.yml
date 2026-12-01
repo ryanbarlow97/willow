@@ -1,11 +1,18 @@
 name: pages
 
-# Publish the reference, as "willow-docs build" writes it, to GitHub Pages
-# at https://ryanbarlow97.github.io/willow/ whenever main changes.
+# Publish the reference of a release, as "willow-docs build" writes it, to
+# GitHub Pages at https://ryanbarlow97.github.io/willow/.
+#
+# The site describes the newest release, not main: a reader should not find
+# an option there that no release has yet. The release workflow starts this
+# one when it has published a release. To publish again by hand:
+#
+#     gh workflow run pages.yml --ref main
+#
+# It runs on main, the only branch that may deploy to Pages, and builds the
+# tag of the newest release.
 
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
 
 # One deployment at a time. A deployment in progress is left to finish,
@@ -26,10 +33,18 @@ jobs:
       contents: read
       pages: read
     steps:
+    - id: release
+      name: find the newest release
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        tag=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+        echo "tag=$tag" >>"$GITHUB_OUTPUT"
     # The reference says which Willow it describes, and the version comes
     # from the tags, so fetch them and the history that leads to them.
     - uses: actions/checkout@v7
       with:
+        ref: refs/tags/${{ steps.release.outputs.tag }}
         fetch-depth: 0
     - uses: actions/setup-go@v7
       with:

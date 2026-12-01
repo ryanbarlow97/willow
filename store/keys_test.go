@@ -218,7 +218,7 @@ func TestChallengeLimitsAndDeletedKey(t *testing.T) {
 	for i := 0; i < 2*maxChallengeTries; i++ {
 		other := newSigner(t)
 		sig, _ := sshauth.Sign(rand.Reader, other, "h", c)
-		if _, _, err := f.s.AuthenticateSSH("192.0.2.1", "h", c, pubLine(other), sshauth.EncodeSignature(sig)); err == nil || !strings.Contains(err.Error(), "not registered") {
+		if _, _, err := f.s.AuthenticateSSH("192.0.2.1", "h", c, pubLine(other), sshauth.EncodeSignature(sig)); err == nil || !strings.Contains(err.Error(), "not registered") || !strings.Contains(err.Error(), "'willow user add-key'") {
 			t.Fatalf("unknown key %d: %v", i, err)
 		}
 	}

@@ -33,4 +33,5 @@ jobs:
     - name: Signed-off-by
       run: |
         ./ci/check-signoff.sh \
-          "${{github.event.pull_request.base.sha}}"
+          "${{github.event.pull_request.base.sha}}" \
+          "${{github.event.pull_request.head.sha}}"

@@ -343,7 +343,7 @@ func (s *Store) AuthenticateSSH(client, host, chal, publicKey, signature string)
 	if err != nil {
 		if isNotFound(err) {
 			return nil, nil, &core.Error{Code: "unknown_key", Status: 401,
-				Message: "SSH key " + fp + " is not registered on this server; an administrator can register it with 'willow user add-key', or add it yourself in Grove under Settings, SSH keys"}
+				Message: "SSH key " + fp + " is not registered on this server; an administrator can register it with '" + s.program + " user add-key', or add it yourself in Grove under Settings, SSH keys"}
 		}
 		return nil, nil, err
 	}

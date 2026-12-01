@@ -271,6 +271,7 @@ type Store struct {
 	writeMu sync.Mutex // serialises write transactions within this process
 	dir     string
 	key     *secretKey // seals two-factor secrets (secretkey.go); nil when opened WithoutSecretKey
+	program string     // the server command named in messages to administrators (CommandName)
 
 	clients  *window              // recent failed sign-ins per client address (throttle.go)
 	nets     *window              // recent failed sign-ins per IPv6 /48 network
@@ -313,6 +314,9 @@ func Open(dir string, opts ...Option) (*Store, error) {
 	if o.keyFile == "" {
 		o.keyFile = filepath.Join(dir, SecretKeyName)
 	}
+	if o.program == "" {
+		o.program = "willow"
+	}
 	blobs, err := blob.Open(filepath.Join(dir, "objects"))
 	if err != nil {
 		return nil, err
@@ -324,7 +328,7 @@ func Open(dir string, opts ...Option) (*Store, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(8)
-	if err := migrate(db); err != nil {
+	if err := migrate(db, o.program); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -336,7 +340,7 @@ func Open(dir string, opts ...Option) (*Store, error) {
 	}
 	var key *secretKey
 	if !o.noKey {
-		if key, err = setUpSecretKey(db, o.keyFile); err != nil {
+		if key, err = setUpSecretKey(db, o.keyFile, o.program); err != nil {
 			db.Close()
 			return nil, err
 		}
@@ -346,7 +350,7 @@ func Open(dir string, opts ...Option) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
-	s := &Store{db: db, Blobs: blobs, dir: dir, key: key, dummy: dummy, now: time.Now,
+	s := &Store{db: db, Blobs: blobs, dir: dir, key: key, program: o.program, dummy: dummy, now: time.Now,
 		clients: newWindow(MaxClientFailures), nets: newWindow(MaxNetworkFailures), names: newWindow(MaxFailures), checking: map[accountScope]int{},
 		challenges: map[string]*challenge{}, chPerNet: map[string]int{}, chOrder: list.New(), pending: map[string]*pendingSignIn{},
 		waChallenges: map[challengeKey]*webauthnChallenge{}}
@@ -377,7 +381,7 @@ func initSchema(db *sql.DB) error {
 // schema before the schema itself is applied. Tables that are only added are
 // created by the schema (and listed in addedTables); columns added to
 // existing tables are added here.
-func migrate(db *sql.DB) error {
+func migrate(db *sql.DB, program string) error {
 	// Columns added since the first release, with the definition that adds
 	// them. Existing rows get the default, which keeps what they meant:
 	// areas let every programmer contribute and members of restricted areas
@@ -414,7 +418,7 @@ func migrate(db *sql.DB) error {
 		}
 	}
 	// Before the schema, which indexes users.email_key.
-	dropped, err := reconcileEmailKeys(db)
+	dropped, err := reconcileEmailKeys(db, program)
 	if err != nil {
 		return err
 	}

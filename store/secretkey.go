@@ -50,7 +50,13 @@ type Option func(*openOptions)
 type openOptions struct {
 	keyFile string
 	noKey   bool
+	program string
 }
+
+// CommandName names the command an administrator runs on this server, where
+// a message tells them what to run: "willow", unless a server built on
+// Willow, which runs Willow's commands under its own name, says otherwise.
+func CommandName(name string) Option { return func(o *openOptions) { o.program = name } }
 
 // SecretKeyFile names the secret key file, instead of secret.key in the data
 // directory. It is made if it does not exist and nothing is sealed yet.
@@ -211,7 +217,7 @@ func createKeyFile(path string) ([]byte, error) {
 // setUpSecretKey loads (or, for a repository with nothing sealed yet, makes)
 // the secret key, checks it is the one the repository's secrets are sealed
 // with, and seals any secret stored in plain text by an earlier version.
-func setUpSecretKey(db *sql.DB, path string) (*secretKey, error) {
+func setUpSecretKey(db *sql.DB, path, program string) (*secretKey, error) {
 	var want string
 	if err := db.QueryRow("SELECT value FROM meta WHERE key = 'secret_key_id'").Scan(&want); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
@@ -222,9 +228,9 @@ func setUpSecretKey(db *sql.DB, path string) (*secretKey, error) {
 		return nil, err
 	}
 	pinned := keyPinned(want, total, sealed)
-	recovery := fmt.Sprintf("If the key is lost, 'willow user reset-2fa --all' removes the authenticator app of the %d %s who %s it on, so they can set it up again; "+
+	recovery := fmt.Sprintf("If the key is lost, '%s user reset-2fa --all' removes the authenticator app of the %d %s who %s it on, so they can set it up again; "+
 		"users who also have security keys keep them and their recovery codes.",
-		users, plural(users, "user", "users"), plural(users, "has", "have"))
+		program, users, plural(users, "user", "users"), plural(users, "has", "have"))
 	master, err := readKeyFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		if pinned {

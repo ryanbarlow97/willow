@@ -4,6 +4,10 @@
 Willow is written in Go and needs nothing else to build: there is no
 cgo and no C compiler involved, so every program cross compiles.
 
+Each release at https://github.com/ryanbarlow97/willow/releases has
+the programs already built for Linux, macOS and Windows, if you would
+rather not build them yourself.
+
 Normally you can just do "make" followed by "make install", and that
 will install the Willow programs in your own ~/bin/ directory.  If you
 want to do a global install, you can do
@@ -37,6 +41,10 @@ Issues of note:
    or
 
 	$ GOOS=windows GOARCH=amd64 go build -o bin/ ./cmd/wlw
+
+ - The programs take their version from the git tag they are built
+   from, so build in a clone of the repository.  A build from a
+   source archive says its version is "devel".
 
  - "make test" runs the test suite (go test ./...).  Run it before you
    install a build you made yourself, and before you send a patch.

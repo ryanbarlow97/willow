@@ -57,7 +57,7 @@
       </ul>
     </section>
     {{end}}
-    <p class="side-note">Willow {{.Version}}, released {{.Released}}</p>
+    <p class="side-note">Willow {{.Version}}{{with .Date}} ({{.}}){{end}}</p>
   </nav>
   <div class="scrim" id="scrim" hidden></div>
 

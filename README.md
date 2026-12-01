@@ -43,7 +43,8 @@ See [Documentation/willowtutorial.md][] to get started, then see
 [Documentation/wlw.md][] and [Documentation/willow.md][] for the two
 commands, and `Documentation/wlw-<commandname>.md` or
 `Documentation/willow-<commandname>.md` for documentation of each
-command. The same pages, formatted and searchable, are online at
+command. The pages of the newest release, formatted and searchable,
+are online at
 <https://ryanbarlow97.github.io/willow/>. Every Willow server also
 serves them at `/docs`, and `willow-docs serve` shows them without a
 server.

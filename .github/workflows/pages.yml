@@ -1,12 +1,24 @@
 name: pages
 
-# Publish the reference, as "willow-docs build" writes it, to GitHub Pages
-# at https://ryanbarlow97.github.io/willow/ whenever main changes.
+# Publish the reference of a release, as "willow-docs build" writes it, to
+# GitHub Pages at https://ryanbarlow97.github.io/willow/.
+#
+# The site describes the newest release, not main: a reader should not find
+# an option there that no release has yet. The release workflow starts this
+# one when it has published a release. To publish one by hand:
+#
+#     gh workflow run pages.yml --ref main -f tag=v0.1.0
+#
+# It runs on main, the only branch that may deploy to Pages, and builds the
+# tag it is given.
 
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: The release to publish, as its tag (v0.1.0)
+        required: true
+        type: string
 
 # One deployment at a time. A deployment in progress is left to finish,
 # and the newest one waiting runs after it.
@@ -30,6 +42,7 @@ jobs:
     # from the tags, so fetch them and the history that leads to them.
     - uses: actions/checkout@v7
       with:
+        ref: refs/tags/${{ inputs.tag }}
         fetch-depth: 0
     - uses: actions/setup-go@v7
       with:

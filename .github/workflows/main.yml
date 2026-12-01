@@ -30,8 +30,8 @@ jobs:
             pool: macos-latest
     runs-on: ${{ matrix.vector.pool }}
     steps:
-    - uses: actions/checkout@v6
-    - uses: actions/setup-go@v6
+    - uses: actions/checkout@v7
+    - uses: actions/setup-go@v7
       with:
         go-version-file: go.mod
     - name: build
@@ -57,8 +57,8 @@ jobs:
       GOOS: ${{ matrix.target.goos }}
       GOARCH: ${{ matrix.target.goarch }}
     steps:
-    - uses: actions/checkout@v6
-    - uses: actions/setup-go@v6
+    - uses: actions/checkout@v7
+    - uses: actions/setup-go@v7
       with:
         go-version-file: go.mod
     - run: go build ./...
@@ -69,11 +69,11 @@ jobs:
     name: documentation
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v6
-    - uses: actions/setup-go@v6
+    - uses: actions/checkout@v7
+    - uses: actions/setup-go@v7
       with:
         go-version-file: go.mod
-    - uses: actions/setup-node@v6
+    - uses: actions/setup-node@v7
       with:
         node-version: 24
     - name: build the reference

@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path"
+	"regexp"
 	"strings"
 	"time"
 	"unicode"
@@ -41,18 +42,12 @@ func Canonical(v any) []byte {
 // HashObject hashes the canonical encoding of v.
 func HashObject(v any) string { return HashBytes(Canonical(v)) }
 
-// IsHash reports whether s looks like a SHA-256 hex digest.
-func IsHash(s string) bool {
-	if len(s) != 64 {
-		return false
-	}
-	for _, c := range s {
-		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
-			return false
-		}
-	}
-	return true
-}
+var hashRe = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+// IsHash reports whether s looks like a SHA-256 hex digest: 64 lowercase hex
+// digits and nothing else. The blob store builds file names from hashes that
+// pass it, so it is the check that keeps a caller's string from naming a path.
+func IsHash(s string) bool { return hashRe.MatchString(s) }
 
 // Now returns the current UTC time truncated to milliseconds, formatted as
 // RFC 3339. Willow only ever trusts server clocks for audit timestamps.

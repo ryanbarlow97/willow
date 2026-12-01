@@ -109,6 +109,15 @@ func qInt(r *http.Request, k string) int64 {
 	return n
 }
 
+// qLimit reads the limit parameter as an int. A value too large for one
+// reads as the largest int, which every listing refuses in favour of its
+// default; converting a parsed int64 would instead keep only its low bits
+// where int is 32 bits wide, and so let 4294967301 through as 5.
+func qLimit(r *http.Request) int {
+	n, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	return n
+}
+
 func pathInt(r *http.Request, k string) (int64, error) {
 	n, err := strconv.ParseInt(r.PathValue(k), 10, 64)
 	if err != nil {
@@ -525,7 +534,7 @@ func (s *Server) log(w http.ResponseWriter, r *http.Request, _ *store.User, a *s
 	if err := a.Require(p); err != nil {
 		return err
 	}
-	cs, err := s.Store.Log(p, int(qInt(r, "limit")), qInt(r, "before"), a)
+	cs, err := s.Store.Log(p, qLimit(r), qInt(r, "before"), a)
 	if err != nil {
 		return err
 	}
@@ -791,7 +800,7 @@ func (s *Server) programLinks(w http.ResponseWriter, r *http.Request, u *store.U
 // paging.
 func (s *Server) reviews(w http.ResponseWriter, r *http.Request, _ *store.User, a *store.Access) error {
 	q := r.URL.Query()
-	n := int(qInt(r, "limit"))
+	n := qLimit(r)
 	if n <= 0 || n > 500 {
 		n = 100
 	}
@@ -1060,7 +1069,7 @@ func (s *Server) output(w http.ResponseWriter, r *http.Request, _ *store.User, a
 func (s *Server) audit(w http.ResponseWriter, r *http.Request, u *store.User, a *store.Access) error {
 	q := r.URL.Query()
 	target := strings.Trim(q.Get("target"), "/")
-	evs, err := s.Store.Audit(store.AuditQuery{Target: target, User: q.Get("user"), Before: qInt(r, "before"), Limit: int(qInt(r, "limit")), PathOnly: !u.IsAdmin})
+	evs, err := s.Store.Audit(store.AuditQuery{Target: target, User: q.Get("user"), Before: qInt(r, "before"), Limit: qLimit(r), PathOnly: !u.IsAdmin})
 	if err != nil {
 		return err
 	}

@@ -1,0 +1,31 @@
+# Dependabot version updates: one pull request a week for each ecosystem.
+# https://docs.github.com/code-security/dependabot/dependabot-version-updates/configuration-options-for-the-dependabot.yml-file
+#
+# The npm packages under web/ are left out on purpose. They build the files
+# kept in Documentation/assets, so a new version changes those files and the
+# pull request cannot pass until someone rebuilds them (make doc-assets).
+# Dependabot still opens security updates for them.
+
+version: 2
+updates:
+  - package-ecosystem: "gomod"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    commit-message:
+      prefix: "deps"
+    groups:
+      go-modules:
+        patterns:
+          - "*"
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    commit-message:
+      prefix: "ci"
+    groups:
+      actions:
+        patterns:
+          - "*"

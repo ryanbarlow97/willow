@@ -31,6 +31,11 @@ missing=0
 for commit in $(git rev-list --no-merges "${baseCommit}".."${headCommit}")
 do
 	author=$(git log -1 --format='%an <%ae>' "${commit}")
+	# Dependabot signs its commits off with an address other than the one
+	# it commits with.
+	case "${author}" in
+	"dependabot[bot] <"*) author="dependabot[bot] <support@github.com>" ;;
+	esac
 	if ! git log -1 --format='%(trailers:key=Signed-off-by,valueonly)' "${commit}" |
 		grep -qxF "${author}"
 	then

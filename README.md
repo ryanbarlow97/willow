@@ -56,8 +56,8 @@ provenance ([Documentation/willowprovenance.md][]), access control
 it, is in [Documentation/technical/design.md][].
 
 The development of Willow takes place on GitHub -- everyone is welcome
-to post bug reports, feature requests and comments as issues, and
-patches as pull requests, at <https://github.com/ryanbarlow97/willow>
+to post bug reports and proposals as issues, questions in Discussions,
+and patches as pull requests, at <https://github.com/ryanbarlow97/willow>
 (read [Documentation/SubmittingPatches.md][] for instructions on patch
 submission and [Documentation/CodingGuidelines.md][]).
 

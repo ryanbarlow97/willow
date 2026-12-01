@@ -1,0 +1,87 @@
+name: Bug report
+description: Willow does something other than what its documentation says
+type: Bug
+labels: ["needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for taking the time to report this.
+
+        **This issue is public, and it stays public.** Willow is used on clinical trial work, so before you paste anything, take out study data, program code, and the names of clients, compounds, studies, servers and people. They are often in paths and in messages. Made-up names such as `study01/adam/adsl.sas` describe the problem just as well.
+
+        **Some problems are not reported here.** A way to read or change something without the role for it, to sign in or sign a record as someone else, or to change a history, an audit trail, a signature or an output record without `willow verify` noticing is reported privately: see [SECURITY.md](https://github.com/ryanbarlow97/willow/blob/main/SECURITY.md).
+
+        A question about how to use Willow is asked in [Discussions](https://github.com/ryanbarlow97/willow/discussions/categories/q-a).
+  - type: dropdown
+    id: part
+    attributes:
+      label: Which part of Willow?
+      options:
+        - wlw (the client)
+        - willow serve (the server)
+        - A willow administration command (init, user, area, verify, checkpoint)
+        - The HTTP API
+        - The documentation
+        - Building or installing
+        - Not sure
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Willow version
+      description: What `wlw --version` prints, or `willow --version` on the server. If you built Willow yourself, add the commit you built.
+      placeholder: wlw version 0.1.0
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      description: Where the command that went wrong ran. Choose two if the client and the server are both involved.
+      multiple: true
+      options:
+        - Windows
+        - macOS
+        - Linux
+        - Other (say which below)
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: What did you do?
+      description: The commands you ran, in order, starting from as little as possible. Steps that someone else can run on a new repository are the most useful part of a report.
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened?
+      description: The output or the error message, word for word, with names replaced.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect to happen?
+      description: If a page of the documentation says so, name the page.
+    validations:
+      required: true
+  - type: textarea
+    id: extra
+    attributes:
+      label: Anything else?
+      description: Whatever is unusual about the setup, for example a working copy on a network share, a reverse proxy in front of the server, or the last version in which this worked.
+    validations:
+      required: false
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before you submit
+      options:
+        - label: I have looked for an existing issue about this problem.
+          required: true
+        - label: This report contains no study data, no program code, and no names of clients, compounds, studies, servers or people.
+          required: true

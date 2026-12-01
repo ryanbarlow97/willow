@@ -1,0 +1,58 @@
+name: Proposal
+description: Suggest a change to what Willow does, or a new command or option
+type: Feature
+labels: ["needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Open a proposal before you write the code for anything larger than a fix: it is much cheaper to agree on the shape of a change before the code exists. A maintainer answers by labelling the proposal `accepted`, by asking for changes, or by closing it with the reason. See [Submitting Patches](https://github.com/ryanbarlow97/willow/blob/main/Documentation/SubmittingPatches.md).
+
+        **This issue is public, and it stays public.** Leave out study data, program code, and the names of clients, compounds, studies, servers and people. Made-up names describe a need just as well.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What is the problem?
+      description: What you cannot do today, or what goes wrong, described as it is observed. Say who meets it, for example a programmer, a QC reviewer, a lead or an administrator.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What do you propose?
+      description: The command, option, message or behaviour as a user would see it. An example of the command line and what it prints says more than a description.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: What else did you consider?
+      description: Other ways to solve the problem, including what can be done with Willow as it is, and why they fall short.
+    validations:
+      required: false
+  - type: checkboxes
+    id: permanent
+    attributes:
+      label: Does it change something Willow keeps for good?
+      description: A format, a record or a field that has shipped is supported for good, so these changes need the most discussion. Tick all that apply, or none.
+      options:
+        - label: A stored format or a hashed record (a changeset, a signature, an output record)
+        - label: The audit trail (a new event, or a change to an existing one)
+        - label: The HTTP API, or the `--json` output of a command
+        - label: Who may do what (roles, locks, the QC lifecycle, signatures)
+        - label: An exported name of a Go package that other programs import
+  - type: checkboxes
+    id: work
+    attributes:
+      label: Who will do the work?
+      options:
+        - label: I would like to write this myself once the proposal is accepted.
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before you submit
+      options:
+        - label: I have looked for an existing issue or discussion about this.
+          required: true
+        - label: This proposal contains no study data, no program code, and no names of clients, compounds, studies, servers or people.
+          required: true

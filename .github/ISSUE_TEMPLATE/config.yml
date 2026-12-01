@@ -1,0 +1,15 @@
+# The page a visitor sees when they choose "New issue".
+# https://docs.github.com/communities/using-templates-to-encourage-useful-issues-and-pull-requests/configuring-issue-templates-for-your-repository
+#
+# Every issue is opened from a form, so that a bug report comes with what is
+# needed to reproduce it. Questions and security problems are not issues: the
+# links below send them where they are handled.
+
+blank_issues_enabled: false
+contact_links:
+  - name: Ask a question
+    url: https://github.com/ryanbarlow97/willow/discussions/categories/q-a
+    about: How to do something with Willow, or whether what you see is a bug. Questions are answered in Discussions, not in issues.
+  - name: Report a security or integrity problem
+    url: https://github.com/ryanbarlow97/willow/security/advisories/new
+    about: Privately, never in a public issue. This includes a record that can be changed without "willow verify" noticing. See SECURITY.md.

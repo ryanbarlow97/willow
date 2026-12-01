@@ -132,7 +132,7 @@ needs a very good reason, and is discussed in an issue first.
    `Documentation/willow-<command>.md`, in the layout of a manual
    page: NAME, SYNOPSIS, DESCRIPTION, OPTIONS, EXAMPLES, SEE ALSO.
    Guides are `Documentation/willow<topic>.md`. A change to behaviour
-   changes the page in the same commit.
+   changes the page in the same pull request.
 
  - The synopsis uses the notation of the existing pages: `<placeholder>`
    for a value, `[optional]`, `a|b` for alternatives and `...` for a

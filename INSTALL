@@ -42,16 +42,9 @@ Issues of note:
 
 	$ GOOS=windows GOARCH=amd64 go build -o bin/ ./cmd/wlw
 
- - Nothing in the source says which release it is.  The go command
-   records the tag of the commit it builds in each program, and
-   "wlw --version" and "willow --version" print it: "0.1.0" for the
-   release tagged v0.1.0, and for a commit after it a version that
-   names the commit, such as "0.1.1-0.20261201210555-356c963bfe53".
-   So build in a checkout that has the tags.  A build from a source
-   archive cannot know its version and says "devel"; without a
-   checkout, the go command can fetch and build a release itself:
-
-	$ go install github.com/ryanbarlow97/willow/cmd/...@latest
+ - The programs take their version from the git tag they are built
+   from, so build in a clone of the repository.  A build from a
+   source archive says its version is "devel".
 
  - "make test" runs the test suite (go test ./...).  Run it before you
    install a build you made yourself, and before you send a patch.

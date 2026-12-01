@@ -26,7 +26,11 @@ jobs:
       contents: read
       pages: read
     steps:
+    # The reference says which Willow it describes, and the version comes
+    # from the tags, so fetch them and the history that leads to them.
     - uses: actions/checkout@v7
+      with:
+        fetch-depth: 0
     - uses: actions/setup-go@v7
       with:
         go-version-file: go.mod

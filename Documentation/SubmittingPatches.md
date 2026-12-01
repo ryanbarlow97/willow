@@ -7,20 +7,44 @@ how the code is written, [CodingGuidelines](CodingGuidelines.md).
 
 Willow takes changes as pull requests on GitHub, at
 <https://github.com/ryanbarlow97/willow>. Bug reports and proposals
-are issues there. A problem with security is reported privately
-instead; see [SECURITY.md](../SECURITY.md).
+are issues there, and questions about using Willow are asked in its
+[Discussions](https://github.com/ryanbarlow97/willow/discussions). A
+problem with security is reported privately instead; see
+[SECURITY.md](../SECURITY.md).
+
+## Open an issue before a large change
+
+An issue is opened from a form, one for a bug report and one for a
+proposal. Issues and discussions are public and stay public: leave out
+study data, program code and the names of clients, compounds, studies,
+servers and people. Made-up names describe a problem just as well.
+
+For anything larger than a fix, open a proposal first and say what you
+want to change and why. Willow keeps records that are relied on in
+regulated work, and it never rewrites them: a stored format, a hashed
+record or an audit event that ships has to be supported for good. It
+is much cheaper to agree on the shape of a change before the code
+exists. A small fix needs no issue: open the pull request.
+
+A maintainer answers every issue, and its labels say where it stands:
+
+ - `needs-triage`: the issue is new, and no maintainer has looked at
+   it yet;
+ - `needs-info`: a question to whoever opened it is waiting for an
+   answer;
+ - `accepted`: a maintainer agrees that the bug is a bug, or that the
+   proposal should be built. A pull request for it is welcome. Say in
+   the issue that you are working on it, so that nobody else starts
+   the same work.
+
+A proposal that is declined is closed with the reason. The labels
+`wlw`, `willow`, `store`, `doc` and `build` name the part of Willow an
+issue is about.
 
 ## Decide what to base your work on
 
 Base your work on `main`. It is the only long-lived branch: fixes and
 new features both start there, and releases are tagged on it.
-
-For anything larger than a fix, open an issue first and say what you
-want to change and why. Willow keeps records that are relied on in
-regulated work, and it never rewrites them: a stored format, a hashed
-record or an audit event that ships has to be supported for good. It
-is much cheaper to agree on the shape of a change before the code
-exists.
 
 ## Make one pull request for one logical change
 
@@ -177,5 +201,5 @@ A change is merged, by squashing, when a code owner (see the file
 [CODEOWNERS](../CODEOWNERS)) has approved it, the checks pass and the
 branch is up to date. The maintainer may ask for a change to be split
 or reworded, and may decline a change that does not fit the project
-even when the code is good; opening an issue first avoids that
-surprise.
+even when the code is good; waiting for the issue to be labelled
+`accepted` avoids that surprise.

@@ -1,0 +1,6 @@
+/bin/
+/site/
+/data/
+*.test
+coverage.out
+/web/node_modules/

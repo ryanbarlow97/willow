@@ -1,0 +1,46 @@
+{{define "content"}}
+<div class="home">
+  <header class="doc-header">
+    <h1 class="doc-title">Willow reference</h1>
+    <p class="doc-summary">Manual pages for every <code>wlw</code> and <code>willow</code> command, and guides to QC, electronic signatures, provenance and the HTTP API. New to Willow? Start with the <a href="/docs/willowtutorial">tutorial</a>.</p>
+  </header>
+
+  <section class="box workflow" aria-labelledby="loop-title">
+    <div class="box-head"><h2 id="loop-title">The everyday workflow</h2><span class="muted small">The commands most programmers run, in the order they run them</span></div>
+    <ol class="loop-steps">
+      <li><a href="/docs/wlw-checkout"><i class="icon" aria-hidden="true">download</i><code>wlw checkout</code><span>Get a working copy</span></a></li>
+      <li><a href="/docs/wlw-lock"><i class="icon" aria-hidden="true">lock</i><code>wlw lock</code><span>Take ownership of a program</span></a></li>
+      <li><a href="/docs/wlw-diff"><i class="icon" aria-hidden="true">difference</i><code>wlw diff</code><span>Check what you changed</span></a></li>
+      <li><a href="/docs/wlw-commit"><i class="icon" aria-hidden="true">commit</i><code>wlw commit</code><span>Record it on the server</span></a></li>
+      <li><a href="/docs/wlw-qc"><i class="icon" aria-hidden="true">fact_check</i><code>wlw qc request</code><span>Ask an independent reviewer</span></a></li>
+      <li><a href="/docs/wlw-output"><i class="icon" aria-hidden="true">account_tree</i><code>wlw output record</code><span>Tie each output to its code</span></a></li>
+    </ol>
+  </section>
+
+  <h2 class="section-label">Browse by topic</h2>
+  <div class="topic-grid">
+  {{range .Topics}}
+    <section class="box topic"{{if eq .Title "Guides"}} id="guides"{{end}}>
+      <div class="box-head"><i class="icon" aria-hidden="true">{{.Icon}}</i><h3>{{.Title}}</h3></div>
+      <ul class="topic-list">{{range .Pages}}{{with page .}}<li><a href="/docs/{{.Name}}">{{.Label}}</a><span class="muted">{{.Summary}}</span></li>{{end}}{{end}}</ul>
+    </section>
+  {{end}}
+  </div>
+
+  <h2 class="section-label" id="commands">Every page</h2>
+  <div class="index-columns">
+    <section class="box">
+      <div class="box-head"><h3>Commands</h3><span class="count">{{len .Commands}}</span></div>
+      <div class="table-wrap"><table class="list">
+      {{range .Commands}}<tr><td class="shrink"><a class="mono" href="/docs/{{.Name}}">{{.Name}}</a></td><td class="muted">{{.Summary}}</td></tr>{{end}}
+      </table></div>
+    </section>
+    <section class="box">
+      <div class="box-head"><h3>Guides and file formats</h3><span class="count">{{len .Guides}}</span></div>
+      <div class="table-wrap"><table class="list">
+      {{range .Guides}}<tr><td class="shrink"><a class="mono" href="/docs/{{.Name}}">{{.Name}}</a></td><td class="muted">{{.Summary}}</td></tr>{{end}}
+      </table></div>
+    </section>
+  </div>
+</div>
+{{end}}

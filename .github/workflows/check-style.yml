@@ -1,0 +1,36 @@
+name: check-style
+
+# Check that the Go source is formatted as gofmt formats it and passes
+# go vet, and that every commit of the Pull Request is signed off.
+
+on:
+  pull_request:
+    types: [opened, synchronize]
+
+# Avoid unnecessary builds.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  check-style:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        fetch-depth: 0
+
+    - uses: actions/setup-go@v6
+      with:
+        go-version-file: go.mod
+
+    - name: gofmt and go vet
+      run: make style
+
+    - name: Signed-off-by
+      run: |
+        ./ci/check-signoff.sh \
+          "${{github.event.pull_request.base.sha}}"

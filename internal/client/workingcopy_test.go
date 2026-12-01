@@ -1,0 +1,557 @@
+package client
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+
+	"github.com/ryanbarlow97/willow/api"
+	"github.com/ryanbarlow97/willow/core"
+	"github.com/ryanbarlow97/willow/store"
+)
+
+// twoUsers starts a store and API server with programmers alice and bob.
+func twoUsers(t *testing.T) (*store.Store, *httptest.Server) {
+	t.Helper()
+	t.Setenv("WILLOW_CACHE_DIR", t.TempDir())
+	s, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	for _, u := range []string{"alice", "bob"} {
+		if _, err := s.CreateUser(nil, u, u+" Example", u+"@example.org", pw, store.RoleProgrammer); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mux := http.NewServeMux()
+	mux.Handle("/api/v1/", http.StripPrefix("/api/v1", (&api.Server{Store: s}).Handler()))
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return s, srv
+}
+
+func write(t *testing.T, w *Workspace, local, content string, mode os.FileMode) {
+	t.Helper()
+	abs := w.Abs(local)
+	os.MkdirAll(filepath.Dir(abs), 0o755)
+	os.Chmod(abs, 0o644)
+	if err := os.WriteFile(abs, []byte(content), mode); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(abs, mode); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func statusOf(t *testing.T, w *Workspace) string {
+	t.Helper()
+	sts, err := w.Status(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, s := range sts {
+		x := s.Code + " " + s.Path
+		if s.From != "" {
+			x += " <" + s.From
+		}
+		out = append(out, x)
+	}
+	return strings.Join(out, ", ")
+}
+
+func serverFile(t *testing.T, s *store.Store, p string) (string, *store.Entry) {
+	t.Helper()
+	data, e, err := s.ReadFile(p, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data), e
+}
+
+// The executable flag travels with the file, as svn:executable does: chmod
+// +x is committed, and a checkout gets an executable, still read-only file.
+// Where the file system has no executable bit, wlw chmod keeps the flag.
+func TestExecutableFlagTravels(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no executable bits on Windows")
+	}
+	s, srv := twoUsers(t)
+	a := newWorkspace(t, s, srv, "alice", "S/CSR")
+	write(t, a, "run_all.sh", "#!/bin/sh\nsas adsl.sas\n", 0o755)
+	if _, err := a.Add([]string{"run_all.sh"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Commit("run-all script", nil, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, e := serverFile(t, s, "S/CSR/run_all.sh"); !e.Exec {
+		t.Fatal("the executable bit was not committed")
+	}
+	b := newWorkspace(t, s, srv, "bob", "S/CSR")
+	st, err := os.Stat(b.Abs("run_all.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m := st.Mode().Perm(); m&0o100 == 0 || m&0o222 != 0 {
+		t.Fatalf("checked out as %v, want executable and read-only", m)
+	}
+	if got := statusOf(t, b); got != "" {
+		t.Fatalf("fresh checkout shows %q", got)
+	}
+
+	// alice clears the flag; bob's update follows it.
+	if _, err := a.Lock([]string{"run_all.sh"}, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Chmod([]string{"run_all.sh"}, false); err != nil {
+		t.Fatal(err)
+	}
+	if got := statusOf(t, a); got != "M run_all.sh" {
+		t.Fatalf("status after chmod -x: %q", got)
+	}
+	if d, _ := a.LocalDiff(nil); !strings.Contains(d, "no longer executable") {
+		t.Fatalf("diff does not show the mode change:\n%s", d)
+	}
+	if _, err := a.Commit("not executable", nil, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Update(0); err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := os.Stat(b.Abs("run_all.sh")); st.Mode().Perm()&0o111 != 0 {
+		t.Fatalf("update did not clear the executable bits: %v", st.Mode().Perm())
+	}
+
+	// A file system without executable bits (Windows, some shares): the
+	// flag set with wlw chmod is what gets committed.
+	noBits := false
+	a.Cfg.ExecBits = &noBits
+	if err := a.Chmod([]string{"run_all.sh"}, true); err != nil {
+		t.Fatal(err)
+	}
+	if got := statusOf(t, a); got != "M run_all.sh" {
+		t.Fatalf("status after a recorded chmod +x: %q", got)
+	}
+	if _, err := a.Commit("executable again", nil, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, e := serverFile(t, s, "S/CSR/run_all.sh"); !e.Exec {
+		t.Fatal("the recorded flag was not committed")
+	}
+	if got := statusOf(t, a); got != "" || len(a.Pending.Exec) != 0 {
+		t.Fatalf("after commit: status %q, pending %v", got, a.Pending.Exec)
+	}
+}
+
+// wlw mv renames with history: status shows R, the commit is a move on the
+// server, the lock follows the file, another workspace's update renames it,
+// and revert undoes an uncommitted rename.
+func TestMoveRoundTrip(t *testing.T) {
+	s, srv := twoUsers(t)
+	a := newWorkspace(t, s, srv, "alice", "S/CSR")
+	write(t, a, "adsl.sas", "data adsl;\nrun;\n", 0o644)
+	if _, err := a.Add([]string{"adsl.sas"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Commit("adsl", nil, false); err != nil {
+		t.Fatal(err)
+	}
+	b := newWorkspace(t, s, srv, "bob", "S/CSR")
+
+	// An uncommitted rename can be reverted.
+	if err := a.Move("adsl.sas", "adam/adsl.sas"); err != nil {
+		t.Fatal(err)
+	}
+	if got := statusOf(t, a); got != "R adam/adsl.sas <adsl.sas" {
+		t.Fatalf("status after mv: %q", got)
+	}
+	if _, err := a.Revert([]string{"adam/adsl.sas"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := statusOf(t, a); got != "" || !fileExists(a.Abs("adsl.sas")) || fileExists(a.Abs("adam/adsl.sas")) {
+		t.Fatalf("revert did not undo the rename: %q", got)
+	}
+
+	if _, err := a.Lock([]string{"adsl.sas"}, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Move("adsl.sas", "adam/adsl.sas"); err != nil {
+		t.Fatal(err)
+	}
+	write(t, a, "adam/adsl.sas", "data adsl;\n  set dm;\nrun;\n", 0o644)
+	if got := statusOf(t, a); got != "R adam/adsl.sas <adsl.sas" {
+		t.Fatalf("status after mv and edit: %q", got)
+	}
+	// update with the rename pending keeps it
+	if _, err := a.Update(0); err != nil {
+		t.Fatal(err)
+	}
+	if got := statusOf(t, a); got != "R adam/adsl.sas <adsl.sas" {
+		t.Fatalf("status after update: %q", got)
+	}
+	res, err := a.Commit("move ADSL into adam", nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := statusOf(t, a); got != "" {
+		t.Fatalf("status after commit: %q", got)
+	}
+	var paths []string
+	for _, c := range res.Changeset.Changes {
+		paths = append(paths, c.Action+" "+c.Path+" "+c.From)
+	}
+	if strings.Join(paths, "; ") != "A S/CSR/adam/adsl.sas S/CSR/adsl.sas; D S/CSR/adsl.sas " {
+		t.Fatalf("committed %v", paths)
+	}
+	if h, _ := s.History("S/CSR/adam/adsl.sas", 0, nil); len(h) != 2 || h[0].Path != "S/CSR/adsl.sas" {
+		t.Fatalf("history did not follow: %+v", h)
+	}
+	if st, _ := os.Stat(a.Abs("adam/adsl.sas")); st.Mode().Perm()&0o200 == 0 {
+		t.Fatal("the lock did not follow the renamed file")
+	}
+	up, err := b.Update(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(up.Removed) != 1 || len(up.Added) != 1 || fileExists(b.Abs("adsl.sas")) || !fileExists(b.Abs("adam/adsl.sas")) {
+		t.Fatalf("update after a rename: %+v", up)
+	}
+}
+
+// With eol=crlf a checkout gets CRLF files, they are clean, and a commit
+// stores LF, so a Windows/Linux flip is never a whole-file change. Content
+// committed with CRLF before the policy is left alone until it is edited.
+func TestLineEndingPolicyInWorkspace(t *testing.T) {
+	s, srv := twoUsers(t)
+	alice, _ := s.UserByName("alice")
+	commit := func(p, content string) {
+		t.Helper()
+		h, err := s.PutContent(alice, []byte(content))
+		if err != nil {
+			t.Fatal(err)
+		}
+		head, _ := s.Head()
+		ch := store.ChangeRequest{Path: p, Op: "add", Blob: h, BaseRev: head}
+		if _, err := s.Commit(alice, store.CommitRequest{Message: "add " + p, Changes: []store.ChangeRequest{ch}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	commit("S/CSR/legacy.sas", "old;\r\nfile;\r\n")
+	commit(core.AttributesFile, "* text=auto\n*.sas eol=crlf\n")
+	commit("S/CSR/adsl.sas", "data adsl;\nrun;\n")
+
+	a := newWorkspace(t, s, srv, "alice", "S/CSR")
+	if got, _ := os.ReadFile(a.Abs("adsl.sas")); string(got) != "data adsl;\r\nrun;\r\n" {
+		t.Fatalf("checked out as %q, want CRLF", got)
+	}
+	if got, _ := os.ReadFile(a.Abs("legacy.sas")); string(got) != "old;\r\nfile;\r\n" {
+		t.Fatalf("legacy file checked out as %q", got)
+	}
+	if got := statusOf(t, a); got != "" {
+		t.Fatalf("fresh checkout shows %q", got)
+	}
+	if _, err := a.Lock([]string{"adsl.sas", "legacy.sas"}, ""); err != nil {
+		t.Fatal(err)
+	}
+	// Saving the file with LF endings (a Linux editor) is not a change.
+	write(t, a, "adsl.sas", "data adsl;\nrun;\n", 0o644)
+	if got := statusOf(t, a); got != "" {
+		t.Fatalf("a line-ending flip shows as %q", got)
+	}
+	write(t, a, "adsl.sas", "data adsl;\r\n  set dm;\r\nrun;\r\n", 0o644)
+	write(t, a, "legacy.sas", "old;\r\nfile;\r\nedited;\r\n", 0o644)
+	write(t, a, "t_ae.R", "x <- 1\r\n", 0o644)
+	if _, err := a.Add([]string{"t_ae.R"}); err != nil {
+		t.Fatal(err)
+	}
+	if d, _ := a.LocalDiff([]string{"adsl.sas"}); !strings.Contains(d, "\n+  set dm;\n") || strings.Count(d, "\n+") != 2 || strings.Contains(d, "\n-") {
+		t.Fatalf("local diff is not one added line:\n%s", d)
+	}
+	if _, err := a.Commit("edit", nil, false); err != nil {
+		t.Fatal(err)
+	}
+	for p, want := range map[string]string{
+		"S/CSR/adsl.sas":   "data adsl;\n  set dm;\nrun;\n",
+		"S/CSR/legacy.sas": "old;\nfile;\nedited;\n",
+		"S/CSR/t_ae.R":     "x <- 1\n",
+	} {
+		if got, _ := serverFile(t, s, p); got != want {
+			t.Errorf("%s stored as %q, want %q", p, got, want)
+		}
+	}
+	if got := statusOf(t, a); got != "" {
+		t.Fatalf("status after commit: %q", got)
+	}
+}
+
+// Checked-out files and directories get the permissions the umask allows,
+// less the write bits until the file is locked, as git and SVN create them.
+func TestCheckoutHonoursUmask(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no umask on Windows")
+	}
+	s, srv := twoUsers(t)
+	a := newWorkspace(t, s, srv, "alice", "S/CSR")
+	write(t, a, "adam/adsl.sas", "data adsl; run;\n", 0o644)
+	if _, err := a.Add([]string{"adam"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Commit("adsl", nil, false); err != nil {
+		t.Fatal(err)
+	}
+	old := setUmask(0o027)
+	defer setUmask(old)
+	b := newWorkspace(t, s, srv, "bob", "S/CSR")
+	check := func(p string, want os.FileMode) {
+		t.Helper()
+		st, err := os.Stat(b.Abs(p))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.Mode().Perm() != want {
+			t.Fatalf("%s is %v, want %v", p, st.Mode().Perm(), want)
+		}
+	}
+	check("adam", 0o750)
+	check("adam/adsl.sas", 0o440)
+	if _, err := b.Lock([]string{"adam/adsl.sas"}, ""); err != nil {
+		t.Fatal(err)
+	}
+	check("adam/adsl.sas", 0o640)
+}
+
+// wlw add stores names in NFC, renaming a decomposed file name, and refuses
+// a name that only differs in letter case or Unicode form from a tracked one.
+func TestAddComposesUnicodeNames(t *testing.T) {
+	if runtime.GOOS == "darwin" {
+		t.Skip("macOS file systems treat both forms as one name")
+	}
+	s, srv := twoUsers(t)
+	a := newWorkspace(t, s, srv, "alice", "S/CSR")
+	nfd, nfc := "résumé.sas", "résumé.sas"
+	write(t, a, nfd, "x\n", 0o644)
+	added, err := a.Add([]string{nfd})
+	if err != nil || len(added) != 1 || added[0] != nfc {
+		t.Fatalf("add: %q %v", added, err)
+	}
+	if fileExists(a.Abs(nfd)) || !fileExists(a.Abs(nfc)) {
+		t.Fatal("the file was not renamed to its NFC name")
+	}
+	if _, err := a.Commit("résumé", nil, false); err != nil {
+		t.Fatal(err)
+	}
+	write(t, a, "RÉSUMÉ.sas", "y\n", 0o644)
+	if _, err := a.Add([]string{"RÉSUMÉ.sas"}); err == nil || !strings.Contains(err.Error(), "letter case") {
+		t.Fatalf("a name differing only in case was added: %v", err)
+	}
+}
+
+// commitAs commits one file through the store, as another client would.
+func commitAs(t *testing.T, s *store.Store, user, p, content string, exec *bool) {
+	t.Helper()
+	u, _ := s.UserByName(user)
+	h, err := s.PutContent(u, []byte(content))
+	if err != nil {
+		t.Fatal(err)
+	}
+	head, _ := s.Head()
+	ch := store.ChangeRequest{Path: p, Op: "add", Blob: h, BaseRev: head, Exec: exec}
+	if e, err := s.Stat(p, 0); err == nil {
+		ch.Op, ch.BaseBlob = "modify", e.Blob
+		if _, err := s.AcquireLocks(u, store.LockRequest{Paths: []string{p}, Head: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.Commit(u, store.CommitRequest{Message: "edit " + p, Changes: []store.ChangeRequest{ch}, ReleaseLocks: true}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// When the policy changes, an untouched checkout follows it instead of
+// turning into local changes; an edited file keeps its bytes.
+func TestPolicyChangeRewritesCleanFiles(t *testing.T) {
+	s, srv := twoUsers(t)
+	commitAs(t, s, "alice", core.AttributesFile, "*.sas eol=crlf\n", nil)
+	commitAs(t, s, "alice", "S/CSR/a.sas", "a;\nrun;\n", nil)
+	commitAs(t, s, "alice", "S/CSR/b.sas", "b;\nrun;\n", nil)
+	w := newWorkspace(t, s, srv, "bob", "S/CSR")
+	write(t, w, "b.sas", "b;\r\nmine;\r\n", 0o644)
+	commitAs(t, s, "alice", core.AttributesFile, "*.sas -text\n", nil)
+	if _, err := w.Update(0); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(w.Abs("a.sas")); string(got) != "a;\nrun;\n" {
+		t.Fatalf("clean file left as %q", got)
+	}
+	if got, _ := os.ReadFile(w.Abs("b.sas")); string(got) != "b;\r\nmine;\r\n" {
+		t.Fatalf("edited file rewritten to %q", got)
+	}
+	if got := statusOf(t, w); got != "M b.sas" {
+		t.Fatalf("status after the policy changed: %q", got)
+	}
+}
+
+// A renamed file can be locked under its new name, a name scheduled for
+// deletion is free for a case variant, and an executable flag changed on
+// the server is not overwritten by a pending rename.
+func TestPendingRenameEdges(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses executable bits")
+	}
+	s, srv := twoUsers(t)
+	a := newWorkspace(t, s, srv, "alice", "S/CSR")
+	write(t, a, "a.sas", "a\n", 0o644)
+	write(t, a, "Old.sas", "o\n", 0o644)
+	if _, err := a.Add([]string{"a.sas", "Old.sas"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Commit("two", nil, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Move("a.sas", "b.sas"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Lock([]string{"b.sas"}, ""); err != nil {
+		t.Fatalf("lock after mv: %v", err)
+	}
+	if ls, _ := s.Locks("S/CSR"); len(ls) != 1 || ls[0].Path != "S/CSR/a.sas" {
+		t.Fatalf("locked %+v, want the path the server knows", ls)
+	}
+	if err := a.Unlock([]string{"b.sas"}, false, ""); err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := os.Stat(a.Abs("b.sas")); st.Mode().Perm()&0o200 != 0 {
+		t.Fatal("unlock left the renamed file writable")
+	}
+
+	exec := true
+	commitAs(t, s, "bob", "S/CSR/a.sas", "a\n", &exec)
+	if _, err := a.Update(0); err == nil || !strings.Contains(err.Error(), "changed on the server") {
+		t.Fatalf("update over a server-side chmod of a renamed file: %v", err)
+	}
+
+	if err := a.Remove([]string{"Old.sas"}, false); err != nil {
+		t.Fatal(err)
+	}
+	write(t, a, "old.sas", "new\n", 0o644)
+	if _, err := a.Add([]string{"old.sas"}); err != nil {
+		t.Fatalf("add a case variant of a file scheduled for deletion: %v", err)
+	}
+}
+
+// Committing the policy from a working copy applies it there at once, the
+// stat cache survives CRLF checkouts, and a file with only a chmod of yours
+// follows a policy change without becoming a content change.
+func TestPolicyCommittedFromWorkspace(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses executable bits")
+	}
+	s, srv := twoUsers(t)
+	a := newWorkspace(t, s, srv, "alice", "")
+	write(t, a, core.AttributesFile, "*.sas eol=crlf\n", 0o644)
+	write(t, a, "S/run.sas", "a;\nrun;\n", 0o644)
+	if _, err := a.Add([]string{core.AttributesFile, "S/run.sas"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Commit("policy", nil, false); err != nil {
+		t.Fatal(err)
+	}
+	// no update in between: the next commit already converts
+	write(t, a, "S/new.sas", "n;\r\nrun;\r\n", 0o644)
+	if _, err := a.Add([]string{"S/new.sas"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Commit("crlf file", nil, false); err != nil {
+		t.Fatalf("commit right after committing the policy: %v", err)
+	}
+	if got, _ := serverFile(t, s, "S/new.sas"); got != "n;\nrun;\n" {
+		t.Fatalf("stored %q", got)
+	}
+	// run.sas was clean, so adopting the policy gave it CRLF
+	if got, _ := os.ReadFile(a.Abs("S/run.sas")); string(got) != "a;\r\nrun;\r\n" {
+		t.Fatalf("clean file after the policy was committed: %q", got)
+	}
+	if err := a.Save(); err != nil { // a later save re-examines racy entries
+		t.Fatal(err)
+	}
+	if m := a.Files["S/run.sas"]; m.Size < 0 {
+		t.Fatal("a clean CRLF checkout lost its stat data, so status would hash it every time")
+	}
+
+	// chmod only, then the policy changes: still only a chmod
+	if _, err := a.Lock([]string{"S/run.sas", core.AttributesFile}, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Chmod([]string{"S/run.sas"}, true); err != nil {
+		t.Fatal(err)
+	}
+	write(t, a, core.AttributesFile, "*.sas -text\n", 0o644)
+	if _, err := a.Commit("policy off", []string{core.AttributesFile}, false); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(a.Abs("S/run.sas")); string(got) != "a;\nrun;\n" {
+		t.Fatalf("chmod-only file kept its old line endings: %q", got)
+	}
+	if st, _ := os.Stat(a.Abs("S/run.sas")); st.Mode().Perm()&0o100 == 0 {
+		t.Fatal("the policy rewrite dropped a local chmod +x")
+	}
+	if d, _ := a.LocalDiff([]string{"S/run.sas"}); strings.Contains(d, "@@") || !strings.Contains(d, "now executable") {
+		t.Fatalf("a chmod turned into a content change:\n%s", d)
+	}
+}
+
+// The old name of a pending rename stays taken until the rename is committed.
+func TestOldNameOfPendingRenameIsTaken(t *testing.T) {
+	s, srv := twoUsers(t)
+	a := newWorkspace(t, s, srv, "alice", "S/CSR")
+	write(t, a, "a.sas", "a\n", 0o644)
+	write(t, a, "c.sas", "c\n", 0o644)
+	if _, err := a.Add([]string{"a.sas", "c.sas"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Commit("two", nil, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Move("a.sas", "b.sas"); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Move("c.sas", "a.sas"); err == nil || !strings.Contains(err.Error(), "old name") {
+		t.Fatalf("renamed onto the old name of a pending rename: %v", err)
+	}
+	write(t, a, "a.sas", "again\n", 0o644)
+	if _, err := a.Add([]string{"a.sas"}); err == nil || !strings.Contains(err.Error(), "old name") {
+		t.Fatalf("added the old name of a pending rename: %v", err)
+	}
+	os.Remove(a.Abs("a.sas"))
+	// nor a case variant of it: reverting the rename would then collide
+	write(t, a, "A.sas", "variant\n", 0o644)
+	if _, err := a.Add([]string{"A.sas"}); err == nil || !strings.Contains(err.Error(), "old name") {
+		t.Fatalf("added a case variant of a pending rename's old name: %v", err)
+	}
+	os.Remove(a.Abs("A.sas"))
+	// A rename that only changes letter case does not make its own new
+	// name "the old name": adding the directory still works.
+	if err := a.Move("c.sas", "C.sas"); err != nil {
+		t.Fatal(err)
+	}
+	write(t, a, "new.sas", "n\n", 0o644)
+	if added, err := a.Add([]string{"C.sas", "new.sas"}); err != nil || len(added) != 1 || added[0] != "new.sas" {
+		t.Fatalf("add beside a case-only rename: %v %v", added, err)
+	}
+	if _, err := a.Revert([]string{"new.sas", "C.sas"}); err != nil {
+		t.Fatal(err)
+	}
+	os.Remove(a.Abs("new.sas"))
+	if err := a.Move("b.sas", "a.sas"); err != nil { // renaming it back is fine
+		t.Fatal(err)
+	}
+	if got := statusOf(t, a); got != "" {
+		t.Fatalf("status after renaming back: %q", got)
+	}
+}

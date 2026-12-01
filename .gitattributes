@@ -1,0 +1,20 @@
+* whitespace=trail,space
+*.go whitespace=trail,space,incomplete text eol=lf diff=golang
+*.sh whitespace=indent,trail,space,incomplete text eol=lf
+*.md text eol=lf
+*.html text eol=lf
+/Makefile text eol=lf
+/go.mod text eol=lf
+/go.sum text eol=lf
+CODE_OF_CONDUCT.md -whitespace
+COPYING -whitespace
+# Built by web/scripts/build.mjs: not for reading or reviewing by hand.
+/Documentation/assets/docs.js -whitespace linguist-generated
+/Documentation/assets/theme.js -whitespace linguist-generated
+/Documentation/assets/tokens.css linguist-generated
+/Documentation/assets/fonts.css linguist-generated
+/Documentation/assets/icons.json linguist-generated
+/Documentation/assets/fonts/* binary
+/web/package-lock.json -whitespace linguist-generated
+# The list is data, kept as published.
+/store/common-passwords.txt -whitespace

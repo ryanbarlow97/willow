@@ -1,0 +1,5 @@
+material-symbols-outlined.woff2 is a subset of Material Symbols Outlined, the
+icon font by Google (https://github.com/google/material-design-icons), cut
+down by web/scripts/build.mjs to the icons the reference uses. It is under
+the Apache License, Version 2.0, in the file LICENSE in this directory, not
+under the license of the rest of Willow.

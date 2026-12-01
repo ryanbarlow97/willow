@@ -1,0 +1,33 @@
+{{define "content"}}
+{{$p := .Page}}
+<div class="page-grid">
+  <article class="doc">
+    <header class="doc-header" id="_name">
+      <h1 class="doc-title">{{$p.Name}}<span class="doc-section">({{$p.Section}})</span></h1>
+      <p class="doc-summary">{{$p.Summary}}</p>
+      <div class="row doc-meta">
+        <span class="badge outline"><i class="icon" aria-hidden="true">{{if eq $p.Kind "command"}}terminal{{else if eq $p.Section 5}}description{{else}}menu_book{{end}}</i>{{kind $p}}</span>
+        <span class="badge outline"><i class="icon" aria-hidden="true">history</i>Updated in {{$p.Updated}}</span>
+      </div>
+    </header>
+
+    {{with $p.TOC}}
+    <nav class="toc-chips" aria-label="On this page">
+      {{range .}}<a href="#{{.ID}}">{{.Title}}</a>{{end}}
+    </nav>
+    {{end}}
+
+    <div class="man-page">
+      {{$p.HTML}}
+    </div>
+    <p class="doc-footer" id="_willow">Part of the Willow suite: see <a href="/docs/wlw">wlw(1)</a>.</p>
+  </article>
+
+  {{with $p.TOC}}
+  <nav class="toc" aria-labelledby="toc-title">
+    <h2 class="toc-title" id="toc-title">On this page</h2>
+    <ul>{{range .}}<li><a href="#{{.ID}}">{{.Title}}</a></li>{{end}}</ul>
+  </nav>
+  {{end}}
+</div>
+{{end}}

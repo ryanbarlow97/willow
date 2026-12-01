@@ -1,0 +1,809 @@
+package store
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+
+	"github.com/ryanbarlow97/willow/core"
+)
+
+const pw = "correct horse battery"
+
+type fixture struct {
+	t                             *testing.T
+	s                             *Store
+	admin, alice, bob, carol, vic *User
+}
+
+func setup(t *testing.T) *fixture {
+	t.Helper()
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	f := &fixture{t: t, s: s}
+	mk := func(name, role string) *User {
+		u, err := s.CreateUser(nil, name, strings.ToUpper(name[:1])+name[1:]+" Example", name+"@example.org", pw, role)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return u
+	}
+	f.admin, f.alice, f.bob, f.carol, f.vic = mk("admin", RoleAdmin), mk("alice", RoleProgrammer), mk("bob", RoleProgrammer), mk("carol", RoleProgrammer), mk("vic", RoleViewer)
+	return f
+}
+
+func (f *fixture) put(u *User, content string) string {
+	h, err := f.s.PutContent(u, []byte(content))
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return h
+}
+
+func (f *fixture) head() int64 { h, _ := f.s.Head(); return h }
+
+// write commits content to path as u, choosing add or modify from server state.
+func (f *fixture) write(u *User, path, content string) (*CommitResult, error) {
+	ch := ChangeRequest{Path: path, Blob: f.put(u, content), BaseRev: f.head(), Op: "add"}
+	if e, err := f.s.Stat(path, 0); err == nil {
+		ch.Op, ch.BaseBlob = "modify", e.Blob
+	}
+	return f.s.Commit(u, CommitRequest{Message: "edit " + path, Changes: []ChangeRequest{ch}})
+}
+
+func (f *fixture) mustWrite(u *User, path, content string) *CommitResult {
+	f.t.Helper()
+	res, err := f.write(u, path, content)
+	if err != nil {
+		f.t.Fatalf("write %s as %s: %v", path, u.Username, err)
+	}
+	return res
+}
+
+func (f *fixture) lock(u *User, paths ...string) {
+	f.t.Helper()
+	if _, err := f.s.AcquireLocks(u, LockRequest{Paths: paths, Head: true}); err != nil {
+		f.t.Fatalf("lock %v as %s: %v", paths, u.Username, err)
+	}
+}
+
+func (f *fixture) unlock(u *User, paths ...string) {
+	f.t.Helper()
+	if err := f.s.ReleaseLocks(u, LockRequest{Paths: paths}); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+// approve signs review id as u with the scope u is currently shown.
+func (f *fixture) approve(u *User, id int64, comment string) (*Review, error) {
+	_, h, err := f.s.ApprovalScope(id)
+	if err != nil {
+		return nil, err
+	}
+	return f.s.ApproveQC(u, id, cred(u), comment, h)
+}
+
+func cred(u *User) SigningCredentials { return SigningCredentials{Username: u.Username, Password: pw} }
+
+func code(err error) string {
+	var we *core.Error
+	if errors.As(err, &we) {
+		return we.Code
+	}
+	return ""
+}
+
+func (f *fixture) verifyClean() {
+	f.t.Helper()
+	rep, err := f.s.Verify(nil)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	if len(rep.Problems) > 0 {
+		f.t.Fatalf("verify problems: %v", rep.Problems)
+	}
+}
+
+func TestCommitLockingAndConcurrency(t *testing.T) {
+	f := setup(t)
+	const p = "CPD1/ST01/CSR/adam/adsl.sas"
+	res := f.mustWrite(f.alice, p, "data adsl; run;\n")
+	if res.Changeset.Rev != 1 || res.Changeset.Changes[0].Action != "A" {
+		t.Fatalf("unexpected first changeset %+v", res.Changeset)
+	}
+	// modifying requires the lock
+	if _, err := f.write(f.alice, p, "v2\n"); code(err) != "locked" {
+		t.Fatalf("expected lock requirement, got %v", err)
+	}
+	f.lock(f.alice, p)
+	f.mustWrite(f.alice, p, "v2\n")
+	// bob cannot lock or change it while alice holds the lock
+	if _, err := f.s.AcquireLocks(f.bob, LockRequest{Paths: []string{p}, Head: true}); code(err) != "locked" {
+		t.Fatalf("expected lock conflict, got %v", err)
+	}
+	// a stale copy cannot be locked or committed
+	f.unlock(f.alice, p)
+	stale := core.HashBytes([]byte("data adsl; run;\n"))
+	if _, err := f.s.AcquireLocks(f.bob, LockRequest{Paths: []string{p}, Bases: map[string]string{p: stale}}); code(err) != "out_of_date" {
+		t.Fatalf("expected out_of_date lock, got %v", err)
+	}
+	f.lock(f.bob, p)
+	_, err := f.s.Commit(f.bob, CommitRequest{Message: "stale", Changes: []ChangeRequest{{Path: p, Op: "modify", Blob: f.put(f.bob, "v3\n"), BaseRev: 1, BaseBlob: stale}}})
+	if code(err) != "out_of_date" {
+		t.Fatalf("expected out_of_date commit, got %v", err)
+	}
+	// future base and missing message are rejected
+	if _, err := f.s.Commit(f.bob, CommitRequest{Message: "x", Changes: []ChangeRequest{{Path: p, Op: "modify", Blob: f.put(f.bob, "v3\n"), BaseRev: 99}}}); code(err) != "bad_request" {
+		t.Fatalf("expected future base rejection, got %v", err)
+	}
+	if _, err := f.s.Commit(f.bob, CommitRequest{Message: " ", Changes: []ChangeRequest{{Path: p}}}); code(err) != "bad_request" {
+		t.Fatalf("expected empty message rejection, got %v", err)
+	}
+	// viewers are read only
+	if _, err := f.s.Commit(f.vic, CommitRequest{Message: "x", Changes: []ChangeRequest{{Path: "CPD1/x.sas", Op: "add", Blob: f.put(f.alice, "x")}}}); code(err) != "forbidden" {
+		t.Fatalf("expected viewer rejection, got %v", err)
+	}
+	f.verifyClean()
+}
+
+func TestPortableNamespace(t *testing.T) {
+	f := setup(t)
+	f.mustWrite(f.alice, "S/adam/adsl.sas", "x\n")
+	for _, bad := range []string{"S/adam/ADSL.sas", "S/ADAM/other.sas", "S/adam/adsl.sas/x.sas", "S/adam"} {
+		if _, err := f.write(f.alice, bad, "y\n"); err == nil {
+			t.Errorf("commit of colliding path %s accepted", bad)
+		}
+	}
+	f.mustWrite(f.alice, "S/adam/adae.sas", "ok\n")
+}
+
+func TestQCLifecycleDoubleProgramming(t *testing.T) {
+	f := setup(t)
+	const prod, qc, macro = "S/adam/adsl.sas", "S/qc/qc_adsl.sas", "S/macros/derive.sas"
+	f.mustWrite(f.alice, prod, "%include derive;\ndata adsl; run;\n")
+	f.mustWrite(f.alice, macro, "%macro derive; %mend;\n")
+	f.mustWrite(f.bob, qc, "proc compare; run;\n")
+	if _, err := f.s.SetProgramLinks(f.alice, prod, ptr(qc), []string{macro}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.s.RequestQC(f.alice, prod, "alice", cred(f.alice), "", ""); code(err) != "forbidden" {
+		t.Fatalf("self QC allowed: %v", err)
+	}
+	if _, err := f.s.RequestQC(f.alice, prod, "bob", SigningCredentials{"alice", "wrong"}, "", ""); code(err) != "unauthorized" {
+		t.Fatalf("bad password accepted: %v", err)
+	}
+	if _, err := f.s.RequestQC(f.alice, prod, "bob", SigningCredentials{"bob", pw}, "", ""); code(err) != "unauthorized" {
+		t.Fatalf("signing as another user accepted: %v", err)
+	}
+	rv, err := f.s.RequestQC(f.alice, prod, "bob", cred(f.alice), "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// the QC programmer iterating on the QC program does not disturb the open review
+	f.lock(f.bob, qc)
+	f.mustWrite(f.bob, qc, "proc compare base=adsl compare=qc_adsl; run;\n")
+	if p, _ := f.s.Program(prod); p.State != StateInQC {
+		t.Fatalf("QC program edit changed state to %s", p.State)
+	}
+	if _, err := f.approve(f.alice, rv.ID, ""); code(err) != "forbidden" {
+		t.Fatalf("non-reviewer approval allowed: %v", err)
+	}
+	rv, err = f.approve(f.bob, rv.ID, "matches")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rv.Scope.QC == nil || rv.Scope.QC.Rev != f.head() || len(rv.Scope.Deps) != 1 {
+		t.Fatalf("approval scope not pinned: %+v", rv.Scope)
+	}
+	if p, _ := f.s.Program(prod); p.State != StateValidated {
+		t.Fatalf("expected validated, got %s", p.State)
+	}
+	f.verifyClean()
+
+	// a change to a declared dependency revokes validation
+	f.lock(f.alice, macro)
+	res := f.mustWrite(f.alice, macro, "%macro derive; /* v2 */ %mend;\n")
+	if len(res.Invalidated) != 1 || res.Invalidated[0] != prod {
+		t.Fatalf("dependency change did not invalidate: %+v", res.Invalidated)
+	}
+	// bob now edits production; bob may not QC, and his QC program is no longer independent
+	f.lock(f.bob, prod)
+	f.mustWrite(f.bob, prod, "%include derive;\ndata adsl; set dm; run;\n")
+	if _, err := f.s.RequestQC(f.alice, prod, "bob", cred(f.alice), "", ""); code(err) != "forbidden" {
+		t.Fatalf("author allowed as reviewer: %v", err)
+	}
+	rv2, err := f.s.RequestQC(f.bob, prod, "carol", cred(f.bob), "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.approve(f.carol, rv2.ID, ""); code(err) != "forbidden" {
+		t.Fatalf("non-independent double programming approved: %v", err)
+	}
+	// delta QC shows the program since its last validation plus the changed macro
+	d, err := f.s.ReviewDiff(rv2.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var paths []string
+	for _, x := range d {
+		paths = append(paths, x.Path)
+	}
+	if strings.Join(paths, ",") != prod+","+macro {
+		t.Fatalf("delta diff covered %v", paths)
+	}
+	f.verifyClean()
+}
+
+func TestVerifyDetectsTampering(t *testing.T) {
+	f := setup(t)
+	const prod = "S/t_ae.sas"
+	f.mustWrite(f.alice, prod, "proc report; run;\n")
+	rv, _ := f.s.RequestQC(f.alice, prod, "bob", cred(f.alice), "", "")
+	if _, err := f.approve(f.bob, rv.ID, ""); err != nil {
+		t.Fatal(err)
+	}
+	f.verifyClean()
+	anchor, _ := f.s.Verify(nil)
+
+	f.s.db.Exec("UPDATE changesets SET message = 'rewritten' WHERE rev = 1")
+	f.s.db.Exec("DELETE FROM signatures WHERE meaning = ?", MeaningApproved)
+	f.s.db.Exec("UPDATE audit SET target = 'x' WHERE seq = 3")
+	rep, err := f.s.Verify([]Anchor{anchor.Head})
+	if err != nil {
+		t.Fatal(err)
+	}
+	all := strings.Join(rep.Problems, "\n")
+	for _, want := range []string{"r1 content does not match", "missing from the signature table", "audit event 3", "without a matching approval signature"} {
+		if !strings.Contains(all, want) {
+			t.Errorf("verify did not report %q; got:\n%s", want, all)
+		}
+	}
+}
+
+func TestProvenanceStatus(t *testing.T) {
+	f := setup(t)
+	const adsl, tae = "S/adam/adsl.sas", "S/tlf/t_ae.sas"
+	f.mustWrite(f.alice, adsl, "data adsl; run;\n")
+	f.mustWrite(f.alice, tae, "proc report; run;\n")
+	pin := func(p string) Pin { e, _ := f.s.Stat(p, 0); return Pin{e.Path, f.head(), e.Blob} }
+	adslOut := core.HashBytes([]byte("adsl dataset v1"))
+	if _, err := f.s.RecordOutput(f.alice, RecordOutputRequest{Path: "S/data/adsl.xpt", Hash: adslOut, Program: pin(adsl)}); err != nil {
+		t.Fatal(err)
+	}
+	o, err := f.s.RecordOutput(f.alice, RecordOutputRequest{Path: "S/out/t_ae.rtf", Hash: core.HashBytes([]byte("rtf")), Program: pin(tae),
+		Inputs: []OutputInput{{Name: "adsl", Hash: adslOut}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o.Status != OutputUnvalidated {
+		t.Fatalf("expected unvalidated, got %s", o.Status)
+	}
+	// a run attributed to content that was never committed is refused
+	bad := pin(tae)
+	bad.Blob = core.HashBytes([]byte("dirty"))
+	if _, err := f.s.RecordOutput(f.alice, RecordOutputRequest{Path: "S/out/x.rtf", Hash: adslOut, Program: bad}); err == nil {
+		t.Fatal("dirty run accepted")
+	}
+	// regenerating ADSL makes the table stale
+	if _, err := f.s.RecordOutput(f.alice, RecordOutputRequest{Path: "S/data/adsl.xpt", Hash: core.HashBytes([]byte("adsl v2")), Program: pin(adsl)}); err != nil {
+		t.Fatal(err)
+	}
+	o, _ = f.s.Output(o.ID)
+	if o.Status != OutputStale || !strings.Contains(o.StatusReason, "made again after this run") {
+		t.Fatalf("expected stale via upstream, got %s (%s)", o.Status, o.StatusReason)
+	}
+}
+
+func TestBlame(t *testing.T) {
+	f := setup(t)
+	const p = "S/a.R"
+	f.mustWrite(f.alice, p, "a\nb\nc\n")
+	f.lock(f.alice, p)
+	f.mustWrite(f.alice, p, "a\nB\nc\nd\n")
+	f.unlock(f.alice, p)
+	f.lock(f.bob, p)
+	f.mustWrite(f.bob, p, "a\nB\nc\nd\ne\n")
+	bl, err := f.s.Blame(p, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []int64{1, 2, 1, 2, 3}
+	for i, l := range bl {
+		if l.Rev != want[i] {
+			t.Fatalf("line %d attributed to r%d, want r%d", i+1, l.Rev, want[i])
+		}
+	}
+	if bl[4].Author != "bob" {
+		t.Fatalf("author %s", bl[4].Author)
+	}
+}
+
+func TestRestrictedAreas(t *testing.T) {
+	f := setup(t)
+	f.mustWrite(f.alice, "CPD1/ST01/UNBLINDED/t_eff.sas", "x\n")
+	if err := f.s.CreateArea(f.admin, Area{Path: "CPD1/ST01/UNBLINDED", Kind: "effort", Title: "Unblinded"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.s.SetAreaAccess(f.admin, "CPD1/ST01/UNBLINDED", true, []string{"alice"}); err != nil {
+		t.Fatal(err)
+	}
+	a, _ := f.s.Access(f.alice)
+	b, _ := f.s.Access(f.bob)
+	if !a.Can("CPD1/ST01/UNBLINDED/t_eff.sas") || b.Can("CPD1/ST01/UNBLINDED/t_eff.sas") || !b.Can("CPD1/ST01/CSR/x.sas") {
+		t.Fatal("restricted area access wrong")
+	}
+	e, _ := f.s.Stat("CPD1/ST01/UNBLINDED/t_eff.sas", 0)
+	if f.s.CanReadBlob(b, e.Blob) {
+		t.Fatal("non-member can read restricted content by hash")
+	}
+}
+
+func ptr(s string) *string { return &s }
+
+// Round-2 review regressions.
+
+func TestSystemCanAdministerOffline(t *testing.T) { // Fable F1
+	f := setup(t)
+	if err := f.s.CreateArea(System, Area{Path: "S", Kind: "study", Title: "S", Restricted: true}); err != nil {
+		t.Fatal(err)
+	}
+	if as, _ := f.s.Areas(); len(as) != 1 || !as[0].Restricted { // Sol S33
+		t.Fatalf("restricted flag not stored: %+v", as)
+	}
+	if err := f.s.SetAreaAccess(System, "S", true, []string{"alice"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.s.SetUserActive(System, "vic", false); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestIntraCommitCollisions(t *testing.T) { // Sol S5, Fable F9, Neon S7
+	f := setup(t)
+	mk := func(paths ...string) error {
+		var chs []ChangeRequest
+		for _, p := range paths {
+			chs = append(chs, ChangeRequest{Path: p, Op: "add", Blob: f.put(f.alice, p)})
+		}
+		_, err := f.s.Commit(f.alice, CommitRequest{Message: "x", Changes: chs})
+		return err
+	}
+	for _, pair := range [][]string{{"S/t1.sas", "S/T1.sas"}, {"S/notes", "S/notes/a.txt"}, {"S/adam/a.sas", "S/ADAM/b.sas"}} {
+		if err := mk(pair...); err == nil {
+			t.Errorf("one commit accepted colliding adds %v", pair)
+		}
+	}
+	if err := mk("S/a.sas", "S/b.sas"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestKnowingAHashIsNotEnough(t *testing.T) { // Sol S20, Fable F10
+	f := setup(t)
+	f.mustWrite(f.alice, "DMC/secret.sas", "unblinded\n")
+	f.s.CreateArea(f.admin, Area{Path: "DMC", Kind: "effort", Title: "DMC"})
+	f.s.SetAreaAccess(f.admin, "DMC", true, []string{"alice"})
+	e, _ := f.s.Stat("DMC/secret.sas", 0)
+	_, err := f.s.Commit(f.bob, CommitRequest{Message: "steal", Changes: []ChangeRequest{{Path: "S/copy.sas", Op: "add", Blob: e.Blob}}})
+	if err == nil {
+		t.Fatal("bob attached restricted content by hash")
+	}
+	if m := f.s.MissingBlobs(f.bob, []string{e.Blob}); len(m) != 1 {
+		t.Fatal("missing-object answer revealed that restricted content exists")
+	}
+	if err := f.s.PutBlob(f.vic, core.HashBytes([]byte("x")), []byte("x")); code(err) != "forbidden" {
+		t.Fatalf("viewer uploaded content: %v", err)
+	}
+}
+
+func TestDependencyBaselineAndRequesterAuthorship(t *testing.T) { // Sol S8, Fable F3, Neon S2, Sol S28
+	f := setup(t)
+	f.mustWrite(f.alice, "S/m.sas", "%macro m; %mend;\n") // alice's macro, r1
+	f.mustWrite(f.bob, "S/t1.sas", "%m;\n")               // bob's program, r2
+	rv, _ := f.s.RequestQC(f.bob, "S/t1.sas", "carol", cred(f.bob), "", "")
+	if _, err := f.approve(f.carol, rv.ID, ""); err != nil {
+		t.Fatal(err)
+	}
+	// declaring alice's existing macro brings its whole history into scope
+	if _, err := f.s.SetProgramLinks(f.bob, "S/t1.sas", nil, []string{"S/m.sas"}); err != nil {
+		t.Fatal(err)
+	}
+	f.lock(f.bob, "S/t1.sas")
+	f.mustWrite(f.bob, "S/t1.sas", "%m;\n/* v2 */\n")
+	if _, err := f.s.RequestQC(f.bob, "S/t1.sas", "alice", cred(f.bob), "", ""); code(err) != "forbidden" {
+		t.Fatalf("macro author accepted as independent reviewer: %v", err)
+	}
+	// carol authored nothing in scope, so she cannot sign as author
+	if _, err := f.s.RequestQC(f.carol, "S/t1.sas", "alice", cred(f.carol), "", ""); code(err) != "forbidden" {
+		t.Fatalf("non-author signed the author declaration: %v", err)
+	}
+	// a viewer cannot be assigned as reviewer
+	if _, err := f.s.RequestQC(f.bob, "S/t1.sas", "vic", cred(f.bob), "", ""); err == nil {
+		t.Fatal("viewer assigned as reviewer")
+	}
+}
+
+func TestApprovalSignsWhatTheReviewerSaw(t *testing.T) { // Sol S17
+	f := setup(t)
+	f.mustWrite(f.alice, "S/p.sas", "x\n")
+	f.mustWrite(f.bob, "S/qc_p.sas", "qc v1\n")
+	f.s.SetProgramLinks(f.alice, "S/p.sas", ptr("S/qc_p.sas"), nil)
+	rv, _ := f.s.RequestQC(f.alice, "S/p.sas", "bob", cred(f.alice), "", "")
+	_, seen, _ := f.s.ApprovalScope(rv.ID)
+	f.lock(f.bob, "S/qc_p.sas")
+	f.mustWrite(f.bob, "S/qc_p.sas", "qc v2\n")
+	if _, err := f.s.ApproveQC(f.bob, rv.ID, cred(f.bob), "", seen); code(err) != "invalid_state" {
+		t.Fatalf("approval signed a QC version the reviewer had not seen: %v", err)
+	}
+	if _, err := f.approve(f.bob, rv.ID, ""); err != nil {
+		t.Fatal(err)
+	}
+	f.verifyClean()
+}
+
+func TestClearingDependenciesAndNoOpLinks(t *testing.T) { // Sol S27, Fable F8, Neon S17
+	f := setup(t)
+	f.mustWrite(f.alice, "S/m.sas", "m\n")
+	f.mustWrite(f.alice, "S/p.sas", "p\n")
+	f.s.SetProgramLinks(f.alice, "S/p.sas", nil, []string{"S/m.sas"})
+	rv, _ := f.s.RequestQC(f.alice, "S/p.sas", "bob", cred(f.alice), "", "")
+	f.approve(f.bob, rv.ID, "")
+	if _, err := f.s.SetProgramLinks(f.alice, "S/p.sas", nil, []string{"S/m.sas"}); err != nil {
+		t.Fatal(err)
+	}
+	if p, _ := f.s.Program("S/p.sas"); p.State != StateValidated {
+		t.Fatal("an unchanged link revoked validation")
+	}
+	p, err := f.s.SetProgramLinks(f.alice, "S/p.sas", nil, []string{})
+	if err != nil || len(p.Deps) != 0 || p.State != StateDevelopment {
+		t.Fatalf("clearing dependencies: %+v %v", p, err)
+	}
+}
+
+func TestVerifyChecksFullValidatedScope(t *testing.T) { // Sol S24, Fable F4, Neon S3
+	f := setup(t)
+	f.mustWrite(f.alice, "S/m.sas", "m\n")
+	f.mustWrite(f.alice, "S/p.sas", "p\n")
+	f.s.SetProgramLinks(f.alice, "S/p.sas", nil, []string{"S/m.sas"})
+	rv, _ := f.s.RequestQC(f.alice, "S/p.sas", "bob", cred(f.alice), "", "")
+	f.approve(f.bob, rv.ID, "")
+	f.lock(f.alice, "S/m.sas")
+	f.mustWrite(f.alice, "S/m.sas", "m2\n") // invalidates p
+	f.s.db.Exec("UPDATE programs SET state = 'validated' WHERE path = 'S/p.sas'")
+	rep, _ := f.s.Verify(nil)
+	if !strings.Contains(strings.Join(rep.Problems, "\n"), "not what review") {
+		t.Fatalf("state flip after a dependency change not detected: %v", rep.Problems)
+	}
+}
+
+func TestOutputRecordsAreAudited(t *testing.T) { // Sol S25
+	f := setup(t)
+	f.mustWrite(f.alice, "S/p.sas", "p\n")
+	e, _ := f.s.Stat("S/p.sas", 0)
+	f.s.RecordOutput(f.alice, RecordOutputRequest{Path: "S/o.xpt", Hash: core.HashBytes([]byte("o")), Program: Pin{e.Path, e.Rev, e.Blob},
+		Inputs: []OutputInput{{Name: "dm", Hash: core.HashBytes([]byte("dm"))}}})
+	f.verifyClean()
+	f.s.db.Exec(`UPDATE outputs SET inputs = '[]'`)
+	rep, _ := f.s.Verify(nil)
+	if !strings.Contains(strings.Join(rep.Problems, "\n"), "does not match the audit trail") {
+		t.Fatalf("altered output record not detected: %v", rep.Problems)
+	}
+}
+
+func TestAuditVisibility(t *testing.T) { // Sol S19, Fable F2, Neon S15
+	f := setup(t)
+	f.mustWrite(f.alice, "S/DMC/t.sas", "x\n")
+	f.s.CreateArea(f.admin, Area{Path: "S/DMC", Kind: "effort", Title: "DMC"})
+	f.s.SetAreaAccess(f.admin, "S/DMC", true, []string{"alice"})
+	f.lock(f.alice, "S/DMC/t.sas")
+	evs, _ := f.s.Audit(AuditQuery{Target: "S"})
+	b, _ := f.s.Access(f.bob)
+	for _, e := range VisibleAudit(b, evs) {
+		if strings.Contains(e.Target, "DMC") || e.Action == "commit" || e.Action == "area.access" {
+			t.Fatalf("bob sees %s %s", e.Action, e.Target)
+		}
+	}
+	if b.Can("s/dmc/t.sas") { // Neon S21: case-insensitive
+		t.Fatal("letter case bypasses a restricted area")
+	}
+}
+
+func TestLoginThrottle(t *testing.T) { // Fable F16
+	f := setup(t)
+	for i := 0; i < MaxFailures; i++ {
+		f.s.Authenticate("alice", "wrong", "192.0.2.1")
+	}
+	if _, err := f.s.Authenticate("alice", pw, "192.0.2.1"); err == nil {
+		t.Fatal("login allowed after repeated failures")
+	}
+}
+
+// Round-3 review regressions.
+
+func TestRevalidationAfterQCOnlyChange(t *testing.T) { // Sol S38, Fable F19, Neon S33
+	f := setup(t)
+	f.mustWrite(f.alice, "S/p.sas", "p\n")
+	f.mustWrite(f.bob, "S/qc_p.sas", "qc v1\n")
+	f.s.SetProgramLinks(f.alice, "S/p.sas", ptr("S/qc_p.sas"), nil)
+	rv, _ := f.s.RequestQC(f.alice, "S/p.sas", "bob", cred(f.alice), "", "")
+	if _, err := f.approve(f.bob, rv.ID, ""); err != nil {
+		t.Fatal(err)
+	}
+	f.lock(f.bob, "S/qc_p.sas")
+	f.mustWrite(f.bob, "S/qc_p.sas", "qc v2\n") // revokes validation, no production change
+	rv2, err := f.s.RequestQC(f.alice, "S/p.sas", "bob", cred(f.alice), "", "")
+	if err != nil {
+		t.Fatalf("the program's author cannot request revalidation: %v", err)
+	}
+	if _, err := f.approve(f.bob, rv2.ID, ""); err != nil {
+		t.Fatal(err)
+	}
+	// A colleague edits a shared macro: the program's own author can still request QC.
+	f.mustWrite(f.carol, "S/m.sas", "m\n")
+	f.s.SetProgramLinks(f.alice, "S/p.sas", nil, []string{"S/m.sas"})
+	f.lock(f.carol, "S/m.sas")
+	f.mustWrite(f.carol, "S/m.sas", "m2\n")
+	if _, err := f.s.RequestQC(f.alice, "S/p.sas", "bob", cred(f.alice), "", ""); err != nil {
+		t.Fatalf("program author blocked after a colleague's macro edit: %v", err)
+	}
+}
+
+// A blinded QC program: the requester cannot see it, yet keeps full use of
+// their own review; nobody without access ever sees the QC pin or diff.
+func TestBlindedQCProgram(t *testing.T) { // Sol S18/S44, Fable F20/F28, Neon S21
+	f := setup(t)
+	f.mustWrite(f.alice, "S/p.sas", "p\n")
+	f.mustWrite(f.bob, "S/QC/qc_p.sas", "secret qc\n")
+	f.s.SetProgramLinks(f.alice, "S/p.sas", ptr("S/QC/qc_p.sas"), nil)
+	f.s.CreateArea(f.admin, Area{Path: "S/QC", Kind: "effort", Title: "QC"})
+	f.s.SetAreaAccess(f.admin, "S/QC", true, []string{"bob"})
+	rv, err := f.s.RequestQC(f.alice, "S/p.sas", "bob", cred(f.alice), "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, _ := f.s.Access(f.alice)
+	if !a.CanAll(ReviewVisiblePaths(rv)...) {
+		t.Fatal("the requester cannot see their own review")
+	}
+	ds, _ := f.s.ReviewDiff(rv.ID)
+	for _, d := range ds {
+		if d.Path == "S/QC/qc_p.sas" && a.Can(d.Path) {
+			t.Fatal("QC diff would be shown to the blinded requester")
+		}
+	}
+	if _, err := f.approve(f.bob, rv.ID, ""); err != nil {
+		t.Fatal(err)
+	}
+	done, _ := f.s.Review(rv.ID)
+	RedactReview(a, done)
+	if done.Scope.QC != nil || !done.QCRestricted {
+		t.Fatal("approved review shows a QC pin the viewer cannot access")
+	}
+}
+
+func TestAuditDetailWithSpacesInPaths(t *testing.T) { // Sol S19, Neon S38, Fable F25
+	f := setup(t)
+	f.mustWrite(f.alice, "Study 301/p.sas", "p\n")
+	f.mustWrite(f.alice, "Study 301/DMC/m.sas", "m\n")
+	f.s.CreateArea(f.admin, Area{Path: "Study 301/DMC", Kind: "effort", Title: "DMC"})
+	f.s.SetAreaAccess(f.admin, "Study 301/DMC", true, []string{"alice"})
+	f.s.SetProgramLinks(f.alice, "Study 301/p.sas", nil, []string{"Study 301/DMC/m.sas"})
+	b, _ := f.s.Access(f.bob)
+	evs, _ := f.s.Audit(AuditQuery{Target: "Study 301/p.sas"})
+	for _, e := range VisibleAudit(b, evs) {
+		if strings.Contains(string(e.Detail), "DMC") {
+			t.Fatalf("restricted path with spaces leaked: %s", e.Detail)
+		}
+	}
+}
+
+func TestOpenExistingRefusesNonRepositories(t *testing.T) { // Sol S32
+	dir := t.TempDir()
+	if _, err := OpenExisting(dir); err == nil {
+		t.Fatal("opened a directory with no repository")
+	}
+	os.WriteFile(filepath.Join(dir, "willow.db"), []byte("SQLite format 3\x00 not willow"), 0o644)
+	if _, err := OpenExisting(dir); err == nil {
+		t.Fatal("opened a file that is not a Willow repository")
+	}
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+}
+
+func TestStatusReasonAndAuditDetailRedaction(t *testing.T) { // Sol S39, S19, Fable F25
+	f := setup(t)
+	f.mustWrite(f.alice, "S/p.sas", "p\n")
+	f.mustWrite(f.alice, "S/DMC/m.sas", "m\n")
+	f.s.SetProgramLinks(f.alice, "S/p.sas", nil, []string{"S/DMC/m.sas"})
+	f.s.CreateArea(f.admin, Area{Path: "S/DMC", Kind: "effort", Title: "DMC"})
+	f.s.SetAreaAccess(f.admin, "S/DMC", true, []string{"alice"})
+	e, _ := f.s.Stat("S/p.sas", 0)
+	d, _ := f.s.Stat("S/DMC/m.sas", 0)
+	o, err := f.s.RecordOutput(f.alice, RecordOutputRequest{Path: "S/o.xpt", Hash: core.HashBytes([]byte("o")),
+		Program: Pin{e.Path, e.Rev, e.Blob}, Deps: []Pin{{d.Path, d.Rev, d.Blob}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.lock(f.alice, "S/DMC/m.sas")
+	f.mustWrite(f.alice, "S/DMC/m.sas", "m2\n")
+	o, _ = f.s.Output(o.ID)
+	b, _ := f.s.Access(f.bob)
+	o.RedactReason(b)
+	if strings.Contains(o.StatusReason, "DMC") {
+		t.Fatalf("stale reason names a restricted file: %s", o.StatusReason)
+	}
+	evs, _ := f.s.Audit(AuditQuery{Target: "S/p.sas"})
+	for _, ev := range VisibleAudit(b, evs) {
+		if strings.Contains(string(ev.Detail), "DMC") {
+			t.Fatalf("audit detail names a restricted path: %s %s", ev.Action, ev.Detail)
+		}
+	}
+}
+
+func TestOutputLogNeedsWholeRecord(t *testing.T) { // Sol S20
+	f := setup(t)
+	f.mustWrite(f.alice, "S/DMC/p.sas", "p\n")
+	f.s.CreateArea(f.admin, Area{Path: "S/DMC", Kind: "effort", Title: "DMC"})
+	f.s.SetAreaAccess(f.admin, "S/DMC", true, []string{"alice"})
+	e, _ := f.s.Stat("S/DMC/p.sas", 0)
+	logBlob := f.put(f.alice, "log mentioning unblinded results")
+	if _, err := f.s.RecordOutput(f.alice, RecordOutputRequest{Path: "S/open/o.xpt", Hash: core.HashBytes([]byte("o")),
+		Program: Pin{e.Path, e.Rev, e.Blob}, LogBlob: logBlob}); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := f.s.Access(f.bob)
+	if f.s.CanReadBlob(b, logBlob) {
+		t.Fatal("log readable through an output whose program is restricted")
+	}
+}
+
+// Round-5 review regressions.
+
+func TestApproveRechecksAccessAtSigning(t *testing.T) { // Sol S51, Neon S46, Fable F35
+	f := setup(t)
+	f.mustWrite(f.alice, "S/p.sas", "p\n")
+	f.mustWrite(f.bob, "S/QC/qc_p.sas", "qc\n")
+	f.s.SetProgramLinks(f.alice, "S/p.sas", ptr("S/QC/qc_p.sas"), nil)
+	f.s.CreateArea(f.admin, Area{Path: "S/QC", Kind: "effort", Title: "QC"})
+	f.s.SetAreaAccess(f.admin, "S/QC", true, []string{"bob"})
+	rv, err := f.s.RequestQC(f.alice, "S/p.sas", "bob", cred(f.alice), "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, seen, _ := f.s.ApprovalScope(rv.ID)
+	f.s.SetAreaAccess(f.admin, "S/QC", true, []string{"carol"}) // bob loses access
+	if _, err := f.s.ApproveQC(f.bob, rv.ID, cred(f.bob), "", seen); code(err) != "forbidden" {
+		t.Fatalf("signed a scope the reviewer can no longer access: %v", err)
+	}
+}
+
+func TestRedactReviewMasksTextAboutRestrictedFiles(t *testing.T) { // Sol S52
+	f := setup(t)
+	f.mustWrite(f.alice, "S/p.sas", "p\n")
+	f.mustWrite(f.bob, "S/QC/qc_p.sas", "qc\n")
+	f.s.SetProgramLinks(f.alice, "S/p.sas", ptr("S/QC/qc_p.sas"), nil)
+	f.s.CreateArea(f.admin, Area{Path: "S/QC", Kind: "effort", Title: "QC"})
+	f.s.SetAreaAccess(f.admin, "S/QC", true, []string{"bob"})
+	rv, _ := f.s.RequestQC(f.alice, "S/p.sas", "bob", cred(f.alice), "", "")
+	f.s.Comment(f.bob, rv.ID, 0, `Compared against s\qc\QC_P.SAS line 4`)
+	f.s.Comment(f.bob, rv.ID, 0, "Looks right")
+	got, _ := f.s.Review(rv.ID)
+	a, _ := f.s.Access(f.alice)
+	RedactReview(a, got)
+	if strings.Contains(strings.ToLower(got.Comments[0].Body), "qc_p") || got.Comments[1].Body != "Looks right" {
+		t.Fatalf("comments not redacted correctly: %+v", got.Comments)
+	}
+}
+
+func TestMentionsRestrictedRespectsPathBoundaries(t *testing.T) { // Sol S19, Fable F36
+	f := setup(t)
+	f.mustWrite(f.alice, "S/QC/x.sas", "x\n")
+	f.s.CreateArea(f.admin, Area{Path: "S/QC", Kind: "effort", Title: "QC"})
+	f.s.SetAreaAccess(f.admin, "S/QC", true, []string{"bob"})
+	a, _ := f.s.Access(f.alice)
+	for text, want := range map[string]bool{
+		"S/QC/x.sas": true, "see S\\QC\\x.sas": true, "(s/qc)": true, "S/QC2/m.sas": false, "XS/QC/m.sas": false, "S/QCX": false,
+	} {
+		if got := a.MentionsRestricted(text); got != want {
+			t.Errorf("MentionsRestricted(%q) = %v, want %v", text, got, want)
+		}
+	}
+}
+
+func TestOpenExistingRefusesIncompleteRepository(t *testing.T) { // Sol S32, Fable F40
+	name := "data#1?"
+	if runtime.GOOS == "windows" {
+		name = "data#1" // Windows allows no ? in a file name
+	}
+	dir := filepath.Join(t.TempDir(), name)
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.db.Exec("DROP TABLE area_members")
+	s.Close()
+	if _, err := os.Stat(filepath.Join(dir, "willow.db")); err != nil {
+		t.Fatalf("database not written inside a directory named with # and ?: %v", err)
+	}
+	if _, err := OpenExisting(dir); err == nil || !strings.Contains(err.Error(), "area_members") {
+		t.Fatalf("incomplete repository accepted: %v", err)
+	}
+}
+
+// UI review round 1 (Sol U1): a revision that also touched a restricted
+// area shows its other files but not its message.
+func TestRedactChangesetHidesMixedMessages(t *testing.T) {
+	f := setup(t)
+	f.mustWrite(f.alice, "CPD1/ST01/UNBLINDED/t_eff.sas", "x\n")
+	f.mustWrite(f.alice, "CPD1/ST01/CSR/a.sas", "a\n")
+	if err := f.s.CreateArea(f.admin, Area{Path: "CPD1/ST01/UNBLINDED", Kind: "effort", Title: "Unblinded"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.s.SetAreaAccess(f.admin, "CPD1/ST01/UNBLINDED", true, []string{"alice"}); err != nil {
+		t.Fatal(err)
+	}
+	ch := func(p, c string) ChangeRequest {
+		e, _ := f.s.Stat(p, 0)
+		return ChangeRequest{Path: p, Blob: f.put(f.alice, c), BaseRev: f.head(), Op: "modify", BaseBlob: e.Blob}
+	}
+	f.lock(f.alice, "CPD1/ST01/UNBLINDED/t_eff.sas", "CPD1/ST01/CSR/a.sas")
+	res, err := f.s.Commit(f.alice, CommitRequest{Message: "treatment arm B is active", Changes: []ChangeRequest{
+		ch("CPD1/ST01/UNBLINDED/t_eff.sas", "y\n"), ch("CPD1/ST01/CSR/a.sas", "b\n")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs, _ := f.s.Changeset(res.Changeset.Rev)
+	b, _ := f.s.Access(f.bob)
+	if !b.RedactChangeset(cs) || len(cs.Changes) != 1 || cs.Message != HiddenMessage {
+		t.Fatalf("bob sees %q %+v", cs.Message, cs.Changes)
+	}
+	// Round 2 (all reviewers): a log scoped to the visible folder trims the
+	// restricted change off, and must still hide the message.
+	logged, _ := f.s.Log("CPD1/ST01/CSR", 1, 0, nil)
+	if !b.RedactChangeset(&logged[0]) || logged[0].Message != HiddenMessage {
+		t.Fatalf("scoped log shows bob %q", logged[0].Message)
+	}
+	h, _ := f.s.History("CPD1/ST01/CSR/a.sas", 0, nil)
+	if err := f.s.RedactHistory(b, h); err != nil || h[len(h)-1].Message != HiddenMessage || h[0].Message == HiddenMessage {
+		t.Fatalf("history shows bob %+v", h)
+	}
+	cs, _ = f.s.Changeset(res.Changeset.Rev)
+	a, _ := f.s.Access(f.alice)
+	if !a.RedactChangeset(cs) || len(cs.Changes) != 2 || cs.Message != "treatment arm B is active" {
+		t.Fatalf("alice sees %q %+v", cs.Message, cs.Changes)
+	}
+}
+
+func TestVisibleReviewsFiltersBeforeLimit(t *testing.T) { // Fable UI r3 W7
+	f := setup(t)
+	f.mustWrite(f.alice, "S/p.sas", "p\n")
+	open, err := f.s.RequestQC(f.alice, "S/p.sas", "bob", cred(f.alice), "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.s.CreateArea(f.admin, Area{Path: "S/H", Kind: "effort", Title: "Hidden"})
+	f.s.SetAreaAccess(f.admin, "S/H", true, []string{"alice", "bob"})
+	for _, p := range []string{"S/H/a.sas", "S/H/b.sas", "S/H/c.sas"} {
+		f.mustWrite(f.alice, p, "h\n")
+		if _, err := f.s.RequestQC(f.alice, p, "bob", cred(f.alice), "", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a, _ := f.s.Access(f.carol)
+	got, more, err := f.s.VisibleReviews(a, ReviewFilter{}, 1)
+	if err != nil || len(got) != 1 || got[0].ID != open.ID || more {
+		t.Fatalf("got %+v more=%v err=%v; want only review %d", got, more, err, open.ID)
+	}
+	if got, _, _ := f.s.VisibleReviews(a, ReviewFilter{Before: open.ID}, 1); len(got) != 0 {
+		t.Fatalf("before=%d returned %+v", open.ID, got)
+	}
+}

@@ -1,0 +1,172 @@
+Submitting Patches
+==================
+
+Here are some guidelines for contributing back to this project. There
+is also [a short summary](../.github/CONTRIBUTING.md) and a guide to
+how the code is written, [CodingGuidelines](CodingGuidelines.md).
+
+Willow takes changes as pull requests on GitHub, at
+<https://github.com/ryanbarlow97/willow>. Bug reports and proposals
+are issues there. A problem with security is reported privately
+instead; see [SECURITY.md](../SECURITY.md).
+
+## Decide what to base your work on
+
+Base your work on `main`. It is the only long-lived branch: fixes and
+new features both start there, and releases are tagged on it.
+
+For anything larger than a fix, open an issue first and say what you
+want to change and why. Willow keeps records that are relied on in
+regulated work, and it never rewrites them: a stored format, a hashed
+record or an audit event that ships has to be supported for good. It
+is much cheaper to agree on the shape of a change before the code
+exists.
+
+## Make separate commits for logically separate changes
+
+Give each commit one purpose, and make the project build and pass its
+tests at every commit, so that a later `git bisect` lands on something
+meaningful. A bug fix and the refactoring that made it easy are two
+commits; so are a new option and an unrelated clean-up you noticed on
+the way.
+
+Do not mix whitespace or formatting changes into a commit that
+changes behaviour. Run `git diff --check` before committing: the
+`check-whitespace` workflow runs the same check on every commit of a
+pull request, and `gofmt` decides how the Go source is laid out.
+
+## Describe your changes well
+
+The commit message is the record of the change. The pull request page
+is not: it is not in the repository, and whoever reads the history in
+five years will not see it.
+
+The first line is a short summary of what the commit does, 50
+characters or so, prefixed with the area it touches and a colon, with
+no full stop:
+
+    wlw update: keep the local file when the server deleted it
+
+Areas are command names (`wlw commit`, `willow serve`), packages
+(`store`, `api`, `diff`) or `doc` for the documentation. After a blank
+line, the body explains, in this order:
+
+ - the problem: what is wrong with the current code, or what a user
+   cannot do, described as it is observed;
+ - why this change is the right way to solve it, and what else was
+   considered if the choice is not obvious;
+ - anything a reader needs to know that the diff does not show: a
+   format that stays readable, a message that changed, a case that is
+   deliberately left alone.
+
+Describe the current state in the present tense ("the lock is released
+before the manifest is saved") and give orders to the code base to
+change it ("save the manifest first"), instead of "this patch saves"
+or "I changed". Wrap the body at 72 columns.
+
+When a commit fixes an issue, say so in the body with `Fixes #123`.
+
+For a single-commit pull request, leave the pull request description
+empty: GitHub fills it from the commit message, which should already
+say everything. For a series, the description says what the series as
+a whole achieves and how the commits divide the work.
+
+## Test and document your change
+
+Run the whole suite before you push:
+
+    make test
+
+ - A bug fix comes with a test that fails without it.
+ - A new command, option or message comes with tests of what it does,
+   including what it refuses.
+ - A change to what a command does, or to a file format or an API
+   request, comes with the change to its page under `Documentation/`
+   in the same commit. The pages are the reference users read at
+   `/docs`; `go test ./Documentation/` checks that they render and
+   that every link between them resolves.
+
+If you changed something under `web/`, the documentation templates or
+the topic icons in `Documentation/docs.go`, rebuild the assets with
+`make doc-assets` and commit the result; CI checks that they are up
+to date.
+
+<a id="sign-off"></a>
+## Certify your work by adding your `Signed-off-by` trailer
+
+To improve tracking of who did what, we ask you to certify that you
+wrote the patch or have the right to pass it on under the same license
+as ours, by "signing off" your patch. Without sign-off, we cannot
+accept your patches.
+
+If (and only if) you certify the below D-C-O:
+
+> Developer's Certificate of Origin 1.1
+>
+> By making a contribution to this project, I certify that:
+>
+> a. The contribution was created in whole or in part by me and I
+>    have the right to submit it under the open source license
+>    indicated in the file; or
+>
+> b. The contribution is based upon previous work that, to the best
+>    of my knowledge, is covered under an appropriate open source
+>    license and I have the right under that license to submit that
+>    work with modifications, whether created in whole or in part
+>    by me, under the same open source license (unless I am
+>    permitted to submit under a different license), as indicated
+>    in the file; or
+>
+> c. The contribution was provided directly to me by some other
+>    person who certified (a), (b) or (c) and I have not modified
+>    it.
+>
+> d. I understand and agree that this project and the contribution
+>    are public and that a record of the contribution (including all
+>    personal information I submit with it, including my sign-off) is
+>    maintained indefinitely and may be redistributed consistent with
+>    this project or the open source license(s) involved.
+
+you add a "Signed-off-by" trailer to your commit, that looks like
+this:
+
+    Signed-off-by: Random J Developer <random@developer.example.org>
+
+This line can be added by git if you run the `git commit` command with
+the `-s` option.
+
+Notice that you can place your own `Signed-off-by` trailer when
+forwarding somebody else's patch with the above rules for D-C-O.
+Indeed you are encouraged to do so. Do not forget to keep the original
+author's name and address as the commit's author.
+
+Please use a known identity in the `Signed-off-by` trailer: the name
+you are known by, not a pseudonym the project cannot associate with a
+person. The trailer must name the commit's author; the `check-style`
+workflow checks that every commit of a pull request carries one.
+
+The license of the project is the GNU General Public License version
+2, in the file [COPYING](../COPYING). Do not submit code under any
+other license unless it is a separate file that says so and its
+license is compatible with it.
+
+## Send your pull request
+
+Push your branch to your fork and open a pull request against `main`.
+Then:
+
+ - wait for the checks. `CI` builds and tests on Linux, Windows and
+   macOS, cross compiles for the other platforms and builds the
+   reference; `check-whitespace` and `check-style` look at each
+   commit;
+ - answer review comments in the pull request, and change the commits
+   themselves in response: amend or rebase so that each commit is
+   still one finished change, then force-push the branch. Do not add
+   "fix review comments" commits on top;
+ - keep the branch on top of a recent `main` when asked; do not merge
+   `main` into it.
+
+A change is merged when a maintainer has reviewed it and the checks
+pass. The maintainer may ask for a change to be split, reworded or
+re-based, and may decline a change that does not fit the project even
+when the code is good; opening an issue first avoids that surprise.

@@ -1,0 +1,75 @@
+{{define "layout"}}<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>{{if .Home}}Willow reference{{else}}{{.Title}} · Willow reference{{end}}</title>
+<link rel="icon" href="/docs/assets/willow.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/docs/assets/fonts.css">
+<link rel="stylesheet" href="/docs/assets/tokens.css">
+<link rel="stylesheet" href="/docs/assets/docs.css">
+<script src="/docs/assets/theme.js"></script>
+<script src="/docs/assets/docs.js" defer></script>
+</head>
+<body>
+<a class="sr-only skip" href="#main">Skip to content</a>
+<header class="topbar">
+  <button class="icon-btn drawer-button" id="drawer-button" type="button" aria-label="Show navigation" aria-expanded="false"><i class="icon lg" aria-hidden="true">menu</i></button>
+  <a class="brand" href="/docs/" aria-label="Willow reference home">{{template "leaf"}}<span class="brand-name">Willow</span><span class="brand-sub">reference</span></a>
+  <form class="search" role="search" action="/docs/">
+    <i class="icon" aria-hidden="true">search</i>
+    <input id="search" type="search" placeholder="Search commands and guides" autocomplete="off" spellcheck="false"
+      role="combobox" aria-label="Search the documentation" aria-expanded="false" aria-controls="search-results" aria-autocomplete="list">
+    <kbd aria-hidden="true">/</kbd>
+    <ul id="search-results" class="search-results" role="listbox" aria-label="Matching pages" tabindex="-1" hidden></ul>
+    <p id="search-status" class="search-results search-status" role="status"></p>
+  </form>
+  <div class="top-actions">
+    <details class="dropdown">
+      <summary class="icon-btn" title="Theme" aria-label="Theme" aria-haspopup="menu"><i class="icon lg" aria-hidden="true">contrast</i></summary>
+      <div class="menu" role="menu" aria-label="Theme">
+        <button type="button" role="menuitemradio" data-theme-choice="system" aria-checked="false"><i class="icon" aria-hidden="true">brightness_auto</i>Device theme</button>
+        <button type="button" role="menuitemradio" data-theme-choice="light" aria-checked="false"><i class="icon" aria-hidden="true">light_mode</i>Light</button>
+        <button type="button" role="menuitemradio" data-theme-choice="dark" aria-checked="false"><i class="icon" aria-hidden="true">dark_mode</i>Dark</button>
+      </div>
+    </details>
+    {{with .HomeLink}}<a class="btn sm home-link" href="{{.Href}}"><i class="icon" aria-hidden="true">{{.Icon}}</i><span>{{.Label}}</span></a>{{end}}
+  </div>
+</header>
+
+<div class="shell">
+  <nav class="sidebar" id="drawer" aria-label="Documentation">
+    <div class="drawer-head"><button class="icon-btn" id="drawer-close" type="button" aria-label="Close navigation"><i class="icon lg" aria-hidden="true">close</i></button></div>
+    <ul class="side-list">
+      <li>{{template "side-item" (item "/docs/" "home" "Reference home" .Home)}}</li>
+      <li>{{template "side-item" (item "/docs/willowtutorial" "school" "Tutorial" (and .Page (eq .Page.Name "willowtutorial")))}}</li>
+      <li>{{template "side-item" (item "/docs/willowtutorial#_installing" "install_desktop" "Install" false)}}</li>
+      <li>{{template "side-item" (item "/docs/willowglossary" "dictionary" "Glossary" (and .Page (eq .Page.Name "willowglossary")))}}</li>
+      {{with .HomeLink}}<li class="side-home">{{template "side-item" (item .Href .Icon .Label false)}}</li>{{end}}
+    </ul>
+    {{$cur := ""}}{{with .Page}}{{$cur = .Name}}{{end}}
+    {{range .Drawer}}
+    <section class="side-section">
+      <h2 class="side-heading">{{.Title}}</h2>
+      <ul class="side-list">
+      {{range .Pages}}{{with page .}}<li><a class="side-item" href="/docs/{{.Name}}"{{if eq .Name $cur}} aria-current="page"{{end}}>{{.Label}}</a></li>{{end}}{{end}}
+      </ul>
+    </section>
+    {{end}}
+    <p class="side-note">Willow {{.Version}}, released {{.Released}}</p>
+  </nav>
+  <div class="scrim" id="scrim" hidden></div>
+
+  <main id="main" class="content">
+    {{template "content" .}}
+    <footer class="site-footer">These pages are generated from <code>Documentation</code> in the Willow repository. Every Willow server serves them at <code>/docs</code>.</footer>
+  </main>
+</div>
+<template id="result-icons"><i class="icon">terminal</i><i class="icon">menu_book</i></template>
+</body>
+</html>{{end}}
+
+{{define "side-item"}}<a class="side-item" href="{{.href}}"{{if .current}} aria-current="page"{{end}}><i class="icon" aria-hidden="true">{{.icon}}</i>{{.label}}</a>{{end}}
+
+{{define "leaf"}}<svg viewBox="0 0 32 32" aria-hidden="true"><path d="M7 27C6 17 12 7 25 4c1 11-6 21-18 23z" fill="var(--md-sys-color-primary)"/><path d="M7 27C11 20 16 13 23 7" stroke="var(--md-sys-color-surface)" stroke-width="1.8" fill="none" stroke-linecap="round"/></svg>{{end}}

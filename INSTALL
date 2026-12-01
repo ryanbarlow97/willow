@@ -1,0 +1,66 @@
+
+		Willow installation
+
+Willow is written in Go and needs nothing else to build: there is no
+cgo and no C compiler involved, so every program cross compiles.
+
+Normally you can just do "make" followed by "make install", and that
+will install the Willow programs in your own ~/bin/ directory.  If you
+want to do a global install, you can do
+
+	$ make prefix=/usr/local
+	# make prefix=/usr/local install
+
+(or prefix=/usr, or whatever you like).
+
+"make" is only a convenience.  The same build with the go command is
+
+	$ go build -o bin/ ./cmd/...
+
+which writes three programs to bin/:
+
+	wlw		the client, for programmers' computers
+	willow		the server and its administration commands
+	willow-docs	builds or serves the reference documentation
+
+Issues of note:
+
+ - Willow needs Go 1.27 or later (go.mod names the exact version the
+   project is tested with).  Get it from https://go.dev/dl/.
+
+ - The client is usually wanted on Windows desktops, next to SAS, and
+   the server on Linux.  To build the client for Windows from any
+   system:
+
+	$ make wlw.exe
+
+   or
+
+	$ GOOS=windows GOARCH=amd64 go build -o bin/ ./cmd/wlw
+
+ - "make test" runs the test suite (go test ./...).  Run it before you
+   install a build you made yourself, and before you send a patch.
+
+ - The server keeps a repository in one directory: a SQLite database
+   (through a pure Go driver, so there is no SQLite library to
+   install) and a directory of content-addressed objects.  It needs no
+   database server.  See Documentation/willow-init.md and
+   Documentation/willow-serve.md, and put the server behind a reverse
+   proxy that terminates TLS.
+
+ - The reference documentation is Markdown under Documentation/ and is
+   compiled into the programs, so there is nothing to install for it:
+   every Willow server serves it at /docs, and "willow-docs build"
+   writes it as a static site.
+
+ - The documentation's style sheets, script and icon font are kept
+   built in Documentation/assets, so building Willow does not need
+   Node.js.  Only if you change something under web/, the templates
+   in Documentation/templates, or the topic icons in
+   Documentation/docs.go, rebuild them with Node.js 20 or later:
+
+	$ make doc-assets
+
+   or
+
+	$ cd web && npm ci && npm run build

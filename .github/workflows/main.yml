@@ -1,0 +1,89 @@
+name: CI
+
+on: [push, pull_request]
+
+# For pull requests, only the latest workflow run is allowed to proceed.
+# Older runs are canceled when a new revision is pushed.
+#
+# For pushes, a run for every commit is allowed to proceed.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  # The client runs on programmers' Windows desktops and Macs and the server
+  # on Linux, so the whole test suite runs on all three.
+  test:
+    name: ${{ matrix.vector.jobname }}
+    strategy:
+      fail-fast: false
+      matrix:
+        vector:
+          - jobname: linux
+            pool: ubuntu-latest
+          - jobname: windows
+            pool: windows-latest
+          - jobname: osx
+            pool: macos-latest
+    runs-on: ${{ matrix.vector.pool }}
+    steps:
+    - uses: actions/checkout@v6
+    - uses: actions/setup-go@v6
+      with:
+        go-version-file: go.mod
+    - name: build
+      run: go build -o bin/ ./cmd/...
+    - name: test
+      run: go test ./...
+
+  # There is no cgo, so every program must build for every platform from any
+  # one of them.
+  cross-compile:
+    name: build ${{ matrix.target.goos }}/${{ matrix.target.goarch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - {goos: linux, goarch: arm64}
+          - {goos: windows, goarch: amd64}
+          - {goos: windows, goarch: arm64}
+          - {goos: darwin, goarch: amd64}
+          - {goos: darwin, goarch: arm64}
+    runs-on: ubuntu-latest
+    env:
+      GOOS: ${{ matrix.target.goos }}
+      GOARCH: ${{ matrix.target.goarch }}
+    steps:
+    - uses: actions/checkout@v6
+    - uses: actions/setup-go@v6
+      with:
+        go-version-file: go.mod
+    - run: go build ./...
+
+  # The reference must build as a static site, and the assets kept in
+  # Documentation/assets must be what web/ builds.
+  documentation:
+    name: documentation
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v6
+    - uses: actions/setup-go@v6
+      with:
+        go-version-file: go.mod
+    - uses: actions/setup-node@v6
+      with:
+        node-version: 24
+    - name: build the reference
+      run: |
+        go build -o bin/ ./cmd/willow-docs
+        bin/willow-docs build --out site
+    - name: rebuild Documentation/assets
+      run: |
+        cd web
+        npm ci
+        npm run build
+    - name: check that Documentation/assets is up to date
+      run: git diff --exit-code -- Documentation/assets

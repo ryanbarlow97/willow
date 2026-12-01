@@ -43,9 +43,10 @@ See [Documentation/willowtutorial.md][] to get started, then see
 [Documentation/wlw.md][] and [Documentation/willow.md][] for the two
 commands, and `Documentation/wlw-<commandname>.md` or
 `Documentation/willow-<commandname>.md` for documentation of each
-command. Every Willow server also serves the same pages, formatted
-and searchable, at `/docs`, and `willow-docs serve` shows them without
-a server.
+command. The same pages, formatted and searchable, are online at
+<https://ryanbarlow97.github.io/willow/>. Every Willow server also
+serves them at `/docs`, and `willow-docs serve` shows them without a
+server.
 
 Guides cover the QC lifecycle ([Documentation/willowqc.md][]),
 electronic signatures ([Documentation/willowsignatures.md][]), output

@@ -565,10 +565,24 @@ func (s *Site) Handler() http.Handler {
 	})
 }
 
+// rootedRe matches the start of an attribute that links into the reference.
+var rootedRe = regexp.MustCompile(`\b(href|src|action)="/docs/`)
+
 // Build writes the documentation as a static site under out: /docs/index.html,
 // /docs/<page>/index.html, the assets, and a root page that opens /docs.
-func (s *Site) Build(out string) error {
+func (s *Site) Build(out string) error { return s.BuildAt(out, "") }
+
+// BuildAt is Build for a site that is not served from the root of its host:
+// base is the path the site is published under, such as /willow for
+// https://example.github.io/willow/, and every link is written below it.
+func (s *Site) BuildAt(out, base string) error {
+	if base = strings.Trim(base, "/"); base != "" {
+		base = "/" + base
+	}
 	write := func(rel string, b []byte) error {
+		if base != "" && strings.HasSuffix(rel, ".html") {
+			b = rootedRe.ReplaceAll(b, []byte(`$1="`+html.EscapeString(base)+`/docs/`))
+		}
 		p := filepath.Join(out, filepath.FromSlash(rel))
 		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 			return err
@@ -601,7 +615,8 @@ func (s *Site) Build(out string) error {
 	if err := write("docs/search.json", s.SearchIndex()); err != nil {
 		return err
 	}
-	if err := write("index.html", []byte(`<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="0; url=/docs/"><title>Willow</title><a href="/docs/">Willow documentation</a>`)); err != nil {
+	home := html.EscapeString(base) + "/docs/"
+	if err := write("index.html", []byte(`<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="0; url=`+home+`"><title>Willow</title><a href="/docs/">Willow documentation</a>`)); err != nil {
 		return err
 	}
 	return fs.WalkDir(files, "assets", func(p string, d fs.DirEntry, err error) error {

@@ -3,6 +3,11 @@
 
 import {initMenus, initThemeChoices} from './menu.js';
 
+// Where the reference is served: /docs/ on a Willow server, and below the
+// site's own path when it is a static site that is not at the root of its
+// host. This script is always at assets/docs.js under it.
+const docsRoot = new URL('..', document.currentScript.src).pathname;
+
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 
@@ -29,7 +34,7 @@ function initSearch() {
   let seq = 0; // increases on every query and close, so late results are dropped
   const load = () => index
     ? Promise.resolve(index)
-    : fetch('/docs/search.json').then((r) => r.json()).then((d) => (index = d));
+    : fetch(docsRoot + 'search.json').then((r) => r.json()).then((d) => (index = d));
 
   const score = (e, q) => {
     const n = e.name.toLowerCase(), l = e.label.toLowerCase(), s = e.summary.toLowerCase();
@@ -71,7 +76,7 @@ function initSearch() {
       li.id = 'search-option-' + i;
       li.setAttribute('role', 'option');
       const a = document.createElement('a');
-      a.href = '/docs/' + e.name;
+      a.href = docsRoot + e.name;
       a.tabIndex = -1;
       const icon = icons?.children[e.kind === 'guide' ? 1 : 0]?.cloneNode(true);
       if (icon) { icon.setAttribute('aria-hidden', 'true'); a.append(icon); }

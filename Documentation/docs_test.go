@@ -1,8 +1,11 @@
 package docs
 
 import (
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -151,5 +154,67 @@ func TestWillowAnchor(t *testing.T) {
 		if !strings.Contains(string(page), `id="_willow"`) {
 			t.Errorf("%s has no #_willow anchor", name)
 		}
+	}
+}
+
+// A static site published below a path (a project site on GitHub Pages is
+// at /<repository>/) must keep every link below that path, and every link
+// must name a file that the build wrote.
+func TestBuildAtBasePath(t *testing.T) {
+	s, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := t.TempDir()
+	if err := s.BuildAt(out, "/willow/"); err != nil {
+		t.Fatal(err)
+	}
+	rooted := regexp.MustCompile(`(?:href|src|action)="(/[^"#?]*)`)
+	pages := 0
+	err = filepath.WalkDir(out, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || !strings.HasSuffix(p, ".html") {
+			return err
+		}
+		pages++
+		b, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		rel, _ := filepath.Rel(out, p)
+		for _, m := range rooted.FindAllStringSubmatch(string(b), -1) {
+			target, ok := strings.CutPrefix(m[1], "/willow/docs/")
+			if !ok {
+				t.Errorf("%s: link %s is not below /willow/docs/", rel, m[1])
+				continue
+			}
+			file := filepath.Join(out, "docs", filepath.FromSlash(target))
+			if fi, err := os.Stat(file); err == nil && fi.IsDir() {
+				file = filepath.Join(file, "index.html")
+			}
+			if _, err := os.Stat(file); err != nil {
+				t.Errorf("%s: link %s names no file in the site", rel, m[1])
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := len(s.Pages()) + 3; pages != want { // and the index, the root page and 404.html
+		t.Errorf("built %d HTML files, want %d", pages, want)
+	}
+	root, _ := os.ReadFile(filepath.Join(out, "index.html"))
+	if !strings.Contains(string(root), `url=/willow/docs/"`) {
+		t.Errorf("the root page does not open /willow/docs/: %s", root)
+	}
+
+	// With no base path the site is as it was: links start at /docs/.
+	plain := t.TempDir()
+	if err := s.Build(plain); err != nil {
+		t.Fatal(err)
+	}
+	page, _ := os.ReadFile(filepath.Join(plain, "docs", "wlw-commit", "index.html"))
+	if !strings.Contains(string(page), `href="/docs/assets/docs.css"`) || strings.Contains(string(page), "/willow/") {
+		t.Error("a build with no base path does not link from /docs/")
 	}
 }

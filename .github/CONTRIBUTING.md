@@ -16,8 +16,8 @@ In short:
 - For anything larger than a fix, open a proposal first and wait for it to be
   labelled `accepted`. A small fix needs no issue.
 - Issues, discussions and pull requests are public: leave out study data,
-  program code and the names of clients, compounds, studies, servers and
-  people.
+  the code of study programs, and the names of clients, compounds, studies
+  and servers.
 - Start from `main`, and make each pull request one logical change that builds
   and passes `make test`. It is merged as one commit.
 - Describe the problem and why the change is the right fix in the pull

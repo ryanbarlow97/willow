@@ -10,7 +10,7 @@ body:
 
         **This issue is public, and it stays public.** Willow is used on clinical trial work, so before you paste anything, take out study data, program code, and the names of clients, compounds, studies, servers and people. They are often in paths and in messages. Made-up names such as `study01/adam/adsl.sas` describe the problem just as well.
 
-        **Some problems are not reported here.** A way to read or change something without the role for it, to sign in or sign a record as someone else, or to change a history, an audit trail, a signature or an output record without `willow verify` noticing is reported privately: see [SECURITY.md](https://github.com/ryanbarlow97/willow/blob/main/SECURITY.md).
+        **Some problems are not reported here.** A way to read or change something without the role for it, to sign in or sign a record as someone else, or to change a history, an audit trail, a signature or an output record without `willow verify` noticing is reported privately, even when you are not sure that it is one: see [SECURITY.md](https://github.com/ryanbarlow97/willow/blob/main/SECURITY.md).
 
         A question about how to use Willow is asked in [Discussions](https://github.com/ryanbarlow97/willow/discussions/categories/q-a).
   - type: dropdown
@@ -31,7 +31,7 @@ body:
     id: version
     attributes:
       label: Willow version
-      description: What `wlw --version` prints, or `willow --version` on the server. If you built Willow yourself, add the commit you built.
+      description: What `wlw --version` prints, or `willow --version` on the server. If you built Willow yourself, or could not build it, give the commit.
       placeholder: wlw version 0.1.0
     validations:
       required: true
@@ -39,7 +39,7 @@ body:
     id: os
     attributes:
       label: Operating system
-      description: Where the command that went wrong ran. Choose two if the client and the server are both involved.
+      description: Where the command that went wrong ran. If the client and the server are both involved, choose the system of each and say below which is which.
       multiple: true
       options:
         - Windows
@@ -59,7 +59,7 @@ body:
     id: actual
     attributes:
       label: What happened?
-      description: The output or the error message, word for word, with names replaced.
+      description: The output or the error message, as it was printed. Take out study data and program code, and replace names.
     validations:
       required: true
   - type: textarea

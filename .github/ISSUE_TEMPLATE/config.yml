@@ -9,7 +9,7 @@ blank_issues_enabled: false
 contact_links:
   - name: Ask a question
     url: https://github.com/ryanbarlow97/willow/discussions/categories/q-a
-    about: How to do something with Willow, or whether what you see is a bug. Questions are answered in Discussions, not in issues.
+    about: How to do something with Willow. Questions are answered in Discussions, not in issues.
   - name: Report a security or integrity problem
     url: https://github.com/ryanbarlow97/willow/security/advisories/new
-    about: Privately, never in a public issue. This includes a record that can be changed without "willow verify" noticing. See SECURITY.md.
+    about: Privately, never in a public issue or discussion, even when you are not sure that it is one. See SECURITY.md.

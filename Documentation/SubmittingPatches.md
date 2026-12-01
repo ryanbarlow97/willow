@@ -37,9 +37,9 @@ A maintainer answers every issue, and its labels say where it stands:
    the issue that you are working on it, so that nobody else starts
    the same work.
 
-A proposal that is declined is closed with the reason. The other
-labels name the part of Willow an issue is about: `wlw`, `willow`,
-`store`, `doc` and `build`.
+A proposal that is declined is closed with the reason. The labels
+`wlw`, `willow`, `store`, `doc` and `build` name the part of Willow an
+issue is about.
 
 ## Decide what to base your work on
 

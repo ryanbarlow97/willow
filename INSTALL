@@ -42,6 +42,10 @@ Issues of note:
 
 	$ GOOS=windows GOARCH=amd64 go build -o bin/ ./cmd/wlw
 
+ - The programs take their version from the git tag they are built
+   from, so build in a clone of the repository.  A build from a
+   source archive says its version is "devel".
+
  - "make test" runs the test suite (go test ./...).  Run it before you
    install a build you made yourself, and before you send a patch.
 

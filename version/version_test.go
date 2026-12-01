@@ -34,8 +34,8 @@ func TestVersionOfWillowProgram(t *testing.T) {
 			"0.0.0-20261201210157-f8f274e5e148", "2026-12-01"},
 		{"date is the day in UTC", "v0.1.0", "2026-12-01T23:30:00-05:00", "0.1.0", "2026-12-02"},
 		{"go install of a release", "v0.1.0", "", "0.1.0", ""},
-		{"source archive", "(devel)", "", Devel, ""},
-		{"test binary", "", "", Devel, ""},
+		{"source archive", "(devel)", "", devel, ""},
+		{"test binary", "", "", devel, ""},
 	} {
 		version, date := fromBuild(build(c.module, c.time), true)
 		if version != c.version || date != c.date {
@@ -67,8 +67,8 @@ func TestVersionOfProgramBuiltOnWillow(t *testing.T) {
 		{"commit", &debug.Module{Path: modulePath, Version: "v0.1.1-0.20261201210555-356c963bfe53"},
 			"0.1.1-0.20261201210555-356c963bfe53"},
 		{"replaced", &debug.Module{Path: modulePath, Version: "v0.1.0",
-			Replace: &debug.Module{Path: "../willow"}}, Devel},
-		{"not a dependency", nil, Devel},
+			Replace: &debug.Module{Path: "../willow"}}, devel},
+		{"not a dependency", nil, devel},
 	} {
 		version, date := fromBuild(other(c.dep), true)
 		if version != c.version || date != "" {
@@ -79,7 +79,7 @@ func TestVersionOfProgramBuiltOnWillow(t *testing.T) {
 
 // A program with no build information at all still has a version to print.
 func TestVersionWithoutBuildInfo(t *testing.T) {
-	if version, date := fromBuild(nil, false); version != Devel || date != "" {
-		t.Errorf("got version %q date %q, want %q and no date", version, date, Devel)
+	if version, date := fromBuild(nil, false); version != devel || date != "" {
+		t.Errorf("got version %q date %q, want %q and no date", version, date, devel)
 	}
 }

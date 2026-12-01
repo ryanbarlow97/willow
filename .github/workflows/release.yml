@@ -1,0 +1,77 @@
+name: release
+
+# Publish a release when its tag is pushed: build the programs for every
+# platform and attach them, with their checksums, to a GitHub release.
+#
+# A release is made by tagging a commit of main and pushing the tag:
+#
+#     git tag -a v0.2.0 -m "Willow 0.2.0" origin/main
+#     git push origin v0.2.0
+#
+# Nothing in the source is edited for it; the programs take their version
+# from the tag. The notes of the release start as the list of pull requests
+# since the release before, and can be edited afterwards.
+#
+# A pull request that changes this workflow or its script builds the files
+# too, without publishing them, so that a mistake shows before a tag exists.
+
+on:
+  push:
+    tags: ['v[0-9]*']
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - ci/build-release.sh
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build release
+    runs-on: ubuntu-latest
+    steps:
+    # The version comes from the tags, so fetch them, and the history that
+    # says which one the commit follows.
+    - uses: actions/checkout@v7
+      with:
+        fetch-depth: 0
+    - uses: actions/setup-go@v7
+      with:
+        go-version-file: go.mod
+    - name: build the archives
+      env:
+        TAG: ${{ github.event_name == 'push' && github.ref_name || '' }}
+      run: ./ci/build-release.sh "$RUNNER_TEMP/release" "$TAG"
+    - uses: actions/upload-artifact@v7
+      with:
+        name: release
+        path: ${{ runner.temp }}/release
+        if-no-files-found: error
+
+  # Only this job may write to the repository, and it runs nothing from it.
+  publish:
+    name: publish release
+    if: ${{ github.event_name == 'push' }}
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+    - uses: actions/download-artifact@v8
+      with:
+        name: release
+        path: release
+    - name: check the archives
+      run: cd release && sha256sum --check SHA256SUMS
+    - name: publish
+      env:
+        GH_TOKEN: ${{ github.token }}
+        TAG: ${{ github.ref_name }}
+      run: |
+        gh release create "$TAG" \
+          --repo "$GITHUB_REPOSITORY" \
+          --verify-tag \
+          --title "Willow ${TAG#v}" \
+          --generate-notes \
+          release/*

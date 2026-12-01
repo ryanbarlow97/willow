@@ -1,0 +1,64 @@
+name: CodeQL
+
+# Scan the Go source, the JavaScript under web/ and Documentation/assets, and
+# these workflows with CodeQL.
+#
+# This file replaces GitHub's "default setup" for code scanning, which must
+# stay switched off in the repository's settings: GitHub rejects the results
+# of a workflow while default setup is on. Default setup does not scan the
+# pull requests Dependabot opens, so each of them carried a warning that code
+# scanning could not tell which alerts it introduces. A workflow run for
+# pull_request scans them like any other.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    # Weekly, so that queries added to CodeQL reach code that did not change.
+    - cron: '17 5 * * 1'
+
+# For pull requests, only the latest workflow run is allowed to proceed.
+# Older runs are canceled when a new revision is pushed.
+#
+# For pushes, a run for every commit is allowed to proceed.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  analyze:
+    name: Analyze (${{ matrix.language }})
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # To upload the results. A run that Dependabot starts has a read-only
+      # token unless the workflow asks for more.
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - language: actions
+            build-mode: none
+          - language: go
+            build-mode: autobuild
+          - language: javascript-typescript
+            build-mode: none
+    steps:
+    - uses: actions/checkout@v7
+    - uses: actions/setup-go@v7
+      if: matrix.language == 'go'
+      with:
+        go-version-file: go.mod
+    - uses: github/codeql-action/init@v4
+      with:
+        languages: ${{ matrix.language }}
+        build-mode: ${{ matrix.build-mode }}
+    - uses: github/codeql-action/analyze@v4
+      with:
+        category: /language:${{ matrix.language }}

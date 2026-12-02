@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -297,10 +298,25 @@ func (c *Credentials) Save() error {
 	return os.WriteFile(credPath(), b, 0o600)
 }
 
+// NormServer returns the URL of the server a user named. A name without a
+// scheme is taken as https, so that a sign-in token and a signing password
+// are not sent in the clear by default. Two kinds of name stay http: this
+// machine (localhost or a loopback address), and a server the user is
+// already signed in to over http, as every name without a scheme was by
+// Willow 0.1.0.
 func NormServer(s string) string {
 	s = strings.TrimRight(strings.TrimSpace(s), "/")
-	if s != "" && !strings.Contains(s, "://") {
-		s = "http://" + s
+	if s == "" || strings.Contains(s, "://") {
+		return s
 	}
-	return s
+	if u, err := url.Parse("https://" + s); err == nil {
+		host := u.Hostname() // what a request to the URL would connect to
+		if ip := net.ParseIP(host); strings.EqualFold(host, "localhost") || ip != nil && ip.IsLoopback() {
+			return "http://" + s
+		}
+	}
+	if _, signedIn := LoadCredentials().Servers["http://"+s]; signedIn {
+		return "http://" + s
+	}
+	return "https://" + s
 }

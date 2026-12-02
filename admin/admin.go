@@ -218,6 +218,11 @@ func run(prog, cmd string, args []string) error {
 	fs.Var(&anc, "anchor", "anchor JSON file from '"+prog+" checkpoint' (repeatable)")
 	fs.Var(&proxies, "trusted-proxy", "reverse proxy address or CIDR prefix whose X-Forwarded-For names the client (repeatable, or comma separated)")
 	fs.Parse(args)
+	// Every argument belongs to a flag. One that does not would end the
+	// flags there: "area restrict --path S/QC x --open" would restrict.
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected argument %q: every argument of %s %s is a flag or a flag's value", fs.Arg(0), prog, cmd)
+	}
 
 	st, statErr := os.Stat(filepath.Join(*data, "willow.db"))
 	exists := statErr == nil && st.Size() > 0
@@ -257,10 +262,12 @@ func run(prog, cmd string, args []string) error {
 	if cmd == "init" {
 		// Claim the database file exclusively: if another init got there
 		// while this one waited at the prompt, stop without touching it.
-		if err := os.MkdirAll(*data, 0o755); err != nil {
+		// The repository is its owner's alone: the database holds
+		// password hashes and e-mail addresses.
+		if err := os.MkdirAll(*data, 0o700); err != nil {
 			return err
 		}
-		f, err := os.OpenFile(filepath.Join(*data, "willow.db"), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o644)
+		f, err := os.OpenFile(filepath.Join(*data, "willow.db"), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 		if err != nil {
 			if os.IsExist(err) {
 				return fmt.Errorf("%s already contains a repository", *data)

@@ -87,6 +87,11 @@ administrators):
 - links to restricted QC programs or dependencies are shown as "restricted";
 - audit events are shown only for paths the user can access.
 
+What is hidden is what a restricted area holds, not that it exists. Someone who guesses the
+name of a restricted area can tell that it is one: a path in it is answered differently from
+a path that was never there, so that a working copy never takes losing access for a deletion.
+Do not put anything confidential in the name of an area.
+
 Access checks ignore letter case and Unicode normalisation, as Willow's namespace does.
 
 ## CONTENT AND HASHES

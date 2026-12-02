@@ -19,7 +19,7 @@ import (
 type Store struct{ root string }
 
 func Open(root string) (*Store, error) {
-	if err := os.MkdirAll(root, 0o755); err != nil {
+	if err := os.MkdirAll(root, 0o700); err != nil {
 		return nil, err
 	}
 	return &Store{root: root}, nil
@@ -55,7 +55,7 @@ func (s *Store) Put(data []byte) (string, error) {
 		}
 		damaged = true
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}
 	var buf bytes.Buffer

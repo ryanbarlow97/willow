@@ -45,8 +45,8 @@ New users should start with [willowtutorial(7)](/docs/willowtutorial).
 
 `--server` _&lt;url&gt;_
 :   Talk to this Willow server instead of the one the current working copy uses, or the
-    default set by [wlw-login(1)](/docs/wlw-login). A bare host such as `willow.example:8080`
-    implies `http://`.
+    default set by [wlw-login(1)](/docs/wlw-login). A bare host such as `willow.example:8443`
+    implies `https://`; see [wlw-login(1)](/docs/wlw-login).
 
 `--version`
 :   Print the version of `wlw` and exit.

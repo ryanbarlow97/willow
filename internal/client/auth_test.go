@@ -266,3 +266,34 @@ func TestLoginRateLimited(t *testing.T) {
 		t.Fatalf("proxy's 429: %v", err)
 	}
 }
+
+// TestServerNameWithoutAScheme: a server named without http:// or https://
+// is reached over https, so a token and a signing password are not sent in
+// the clear by default. This machine stays http, and so does a server the
+// user is already signed in to over http, as Willow 0.1.0 signed them in.
+func TestServerNameWithoutAScheme(t *testing.T) {
+	t.Setenv("WILLOW_CONFIG_DIR", t.TempDir())
+	creds := LoadCredentials()
+	creds.Servers["http://intranet:8080"] = ServerCred{Username: "alice"}
+	if err := creds.Save(); err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]string{
+		"willow.example.com":         "https://willow.example.com",
+		"willow.example:8443/":       "https://willow.example:8443",
+		"http://willow.example.com":  "http://willow.example.com",
+		"https://willow.example.com": "https://willow.example.com",
+		"localhost:8080":             "http://localhost:8080",
+		"127.0.0.1:8080":             "http://127.0.0.1:8080",
+		"[::1]:8080":                 "http://[::1]:8080",
+		"intranet:8080":              "http://intranet:8080",
+		"LOCALHOST:8080":             "http://LOCALHOST:8080",
+		// the host is willow.example.com; "localhost:pw" is a user and a password
+		"localhost:pw@willow.example.com": "https://localhost:pw@willow.example.com",
+		"":                                "",
+	} {
+		if got := NormServer(name); got != want {
+			t.Errorf("NormServer(%q) = %q, want %q", name, got, want)
+		}
+	}
+}

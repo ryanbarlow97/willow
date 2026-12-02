@@ -282,6 +282,11 @@ func (s *Store) SetProgramLinks(u *User, path string, qcPath *string, deps []str
 				}
 				var other string
 				if t.QueryRow("SELECT path FROM programs WHERE qc_path = ? AND path != ?", qc, p).Scan(&other) == nil {
+					if acc, err := loadAccess(t, u); err != nil {
+						return err
+					} else if !acc.Can(other) {
+						other = "another program"
+					}
 					return core.BadRequest("%s is already the QC program of %s", qc, other)
 				}
 				if _, err := t.Exec("UPDATE programs SET role = 'qc', updated_at = ? WHERE path = ?", core.Now(), qc); err != nil {
@@ -293,6 +298,18 @@ func (s *Store) SetProgramLinks(u *User, path string, qcPath *string, deps []str
 			}
 			changed = true
 			if prog.QCPath != "" && prog.QCPath != qc {
+				// Unlinking changes the QC program as linking did. Its path
+				// is not named to someone who cannot see it.
+				acc, err := loadAccess(t, u)
+				if err != nil {
+					return err
+				}
+				if !acc.Can(prog.QCPath) {
+					return core.Forbidden("the QC program of %s is in an area you have no access to; someone who works there can unlink it", p)
+				}
+				if err := acc.RequireLevel(LevelContribute, prog.QCPath); err != nil {
+					return err
+				}
 				if _, err := t.Exec("UPDATE programs SET role = 'production', updated_at = ? WHERE path = ?", core.Now(), prog.QCPath); err != nil {
 					return err
 				}
@@ -308,6 +325,11 @@ func (s *Store) SetProgramLinks(u *User, path string, qcPath *string, deps []str
 			for _, d := range deps {
 				dp, err := core.MustFilePath(d)
 				if err != nil {
+					return err
+				}
+				// Also when nothing changes: saying so would tell
+				// someone who cannot see dp that it is a dependency.
+				if err := requireLevel(t, u, LevelRead, dp); err != nil {
 					return err
 				}
 				if dp != p {

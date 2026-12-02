@@ -55,8 +55,10 @@ sign-ins in progress from your network`; try again a minute or two later. The sa
 ## OPTIONS
 
 _&lt;server&gt;_
-:   The Willow server, such as `https://willow.example.com` or `willow.example:8080` (which
-    implies `http://`).
+:   The Willow server, such as `https://willow.example.com`. A name without `http://` or
+    `https://` is taken as `https://`, except `localhost`, and a server you are already
+    signed in to over `http://`. Over `http://` your sign-in and your signing password cross
+    the network unencrypted.
 
 `-i`, `--identity` _&lt;keyfile&gt;_
 :   The private key file to sign in with; no other key is tried. If the same key is loaded

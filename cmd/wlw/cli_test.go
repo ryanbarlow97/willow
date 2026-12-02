@@ -220,3 +220,37 @@ func TestLockNamesTheFileNotItsSpelling(t *testing.T) {
 		t.Fatalf("lock by another spelling printed %q", out)
 	}
 }
+
+// TestUnexpectedArgumentsAreRefused: a command given an argument it has no
+// use for says so and does nothing. "wlw update adsl.sas" used to update
+// every file, to the newest revision.
+func TestUnexpectedArgumentsAreRefused(t *testing.T) {
+	s := newSite(t)
+	alice := s.programmer("alice")
+	s.commit("alice", map[string]string{"S/CSR/adsl.sas": "data adsl;\nrun;\n", "S/CSR/adae.sas": "data adae;\nrun;\n"})
+	alice.wlw("", "checkout", "S/CSR", "csr")
+	s.commit("alice", map[string]string{"S/CSR/advs.sas": "data advs;\nrun;\n"})
+
+	for _, args := range [][]string{
+		{"update", "adsl.sas"},
+		{"update", "--rev", "1", "adsl.sas"},
+		{"status", "adsl.sas"},
+		{"locks", "adsl.sas", "adae.sas"},
+		{"log", "adsl.sas", "adae.sas"},
+		{"qc", "list", "adsl.sas"},
+		{"checkout", "S/CSR", "again", "more"},
+		{"login", s.url, "more"},
+	} {
+		alice.refused("csr", "unexpected argument", args...)
+	}
+	if _, err := os.Stat(filepath.Join(alice.home, "csr", "advs.sas")); err == nil {
+		t.Fatal("a refused update updated the working copy")
+	}
+	if _, err := os.Stat(filepath.Join(alice.home, "csr", "again")); err == nil {
+		t.Fatal("a refused checkout made a directory")
+	}
+	alice.wlw("csr", "status", "--") // the end of options is no argument
+	if out := alice.wlw("csr", "update"); !strings.Contains(out, "advs.sas") {
+		t.Fatalf("update printed %q", out)
+	}
+}

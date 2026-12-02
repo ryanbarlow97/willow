@@ -567,14 +567,28 @@ func (s *Server) log(w http.ResponseWriter, r *http.Request, _ *store.User, a *s
 	if err := a.Require(p); err != nil {
 		return err
 	}
-	cs, err := s.Store.Log(p, qLimit(r), qInt(r, "before"), a)
-	if err != nil {
-		return err
+	// Revisions the caller may not see are left out, and do not count
+	// towards the limit: a page is short only at the end of the history.
+	limit, before := qLimit(r), qInt(r, "before")
+	if limit <= 0 || limit > 500 {
+		limit = 50
 	}
 	out := []store.Changeset{}
-	for _, c := range cs {
-		if a.RedactChangeset(&c) {
-			out = append(out, c)
+	for batch := max(limit, 100); len(out) < limit; {
+		cs, err := s.Store.Log(p, batch, before, a)
+		if err != nil {
+			return err
+		}
+		for _, c := range cs {
+			before = c.Rev
+			if a.RedactChangeset(&c) {
+				if out = append(out, c); len(out) == limit {
+					break
+				}
+			}
+		}
+		if len(cs) < batch {
+			break
 		}
 	}
 	WriteJSON(w, 200, out)
@@ -725,9 +739,8 @@ func (s *Server) unlock(w http.ResponseWriter, r *http.Request, u *store.User, a
 	if err := decode(r, &req); err != nil {
 		return err
 	}
-	if err := requireAll(a, req.Paths); err != nil {
-		return err
-	}
+	// The store decides: a lock of your own you can release where you can
+	// no longer see the file.
 	if err := s.Store.ReleaseLocks(u, req); err != nil {
 		return err
 	}
@@ -1102,13 +1115,28 @@ func (s *Server) output(w http.ResponseWriter, r *http.Request, _ *store.User, a
 func (s *Server) audit(w http.ResponseWriter, r *http.Request, u *store.User, a *store.Access) error {
 	q := r.URL.Query()
 	target := strings.Trim(q.Get("target"), "/")
-	evs, err := s.Store.Audit(store.AuditQuery{Target: target, User: q.Get("user"), Before: qInt(r, "before"), Limit: qLimit(r), PathOnly: !u.IsAdmin})
-	if err != nil {
-		return err
-	}
 	// Each event is authorised on its own: administrators see everything,
-	// others only path events for paths they can access.
-	WriteJSON(w, 200, store.VisibleAudit(a, evs))
+	// others only path events for paths they can access. Events left out do
+	// not count towards the limit: a page is short only at the end.
+	limit, before := qLimit(r), qInt(r, "before")
+	if limit <= 0 || limit > 1000 {
+		limit = 200
+	}
+	out := []store.AuditEvent{}
+	for batch := max(limit, 100); len(out) < limit; {
+		evs, err := s.Store.Audit(store.AuditQuery{Target: target, User: q.Get("user"), Before: before, Limit: batch, PathOnly: !u.IsAdmin})
+		if err != nil {
+			return err
+		}
+		if len(evs) > 0 {
+			before = evs[len(evs)-1].Seq
+		}
+		out = append(out, store.VisibleAudit(a, evs)...)
+		if len(evs) < batch {
+			break
+		}
+	}
+	WriteJSON(w, 200, out[:min(len(out), limit)])
 	return nil
 }
 
@@ -1258,12 +1286,30 @@ func (s *Server) setUserRole(w http.ResponseWriter, r *http.Request, u *store.Us
 	return nil
 }
 
-func (s *Server) users(w http.ResponseWriter, r *http.Request, _ *store.User, _ *store.Access) error {
+// UserName is an account as someone who is no administrator sees it: who
+// there is to name (as a reviewer, say), without e-mail address or site role.
+type UserName struct {
+	Username string `json:"username"`
+	FullName string `json:"full_name"`
+	Active   bool   `json:"active"`
+}
+
+// users lists the accounts: in full for an administrator, as names for
+// anyone else.
+func (s *Server) users(w http.ResponseWriter, r *http.Request, u *store.User, _ *store.Access) error {
 	us, err := s.Store.Users()
 	if err != nil {
 		return err
 	}
-	WriteJSON(w, 200, us)
+	if u.IsAdmin {
+		WriteJSON(w, 200, us)
+		return nil
+	}
+	names := []UserName{}
+	for _, x := range us {
+		names = append(names, UserName{x.Username, x.FullName, x.Active})
+	}
+	WriteJSON(w, 200, names)
 	return nil
 }
 

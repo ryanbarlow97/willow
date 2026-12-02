@@ -1612,15 +1612,16 @@ func (w *Workspace) Resolve(local, mode string) error {
 			}
 			delete(w.Files, local)
 		} else {
-			if contains(w.Pending.Remove, local) {
-				// The server's file comes back where you removed one.
-				if err := w.nameFree(local); err != nil {
-					return fmt.Errorf("%w; 'wlw resolve --mine %s' keeps your deletion", err, local)
-				}
-			}
 			data, err := w.Remote.Blob(w.Cache, c.ServerBlob)
 			if err != nil {
 				return err
+			}
+			if contains(w.Pending.Remove, local) {
+				// The server's file comes back where you removed one. The
+				// name is looked at after the download, which took time.
+				if err := w.nameFree(local); err != nil {
+					return fmt.Errorf("%w; 'wlw resolve --mine %s' keeps your deletion", err, local)
+				}
 			}
 			if err := w.writeFile(local, data, mine[local], c.ServerExec); err != nil {
 				return err
@@ -1784,40 +1785,52 @@ func (w *Workspace) renamedTo(p string) (string, bool) {
 // and not of the disk, on every file system: the repository holds one of the
 // two, and a renamed file can sit in the removed one's directory, spelled as
 // the removed one was. It is also taken by a file the file system has at
-// local under another spelling, tracked or not, which was written after the
-// removal. A file spelled as local is the removed one written again, and
-// is local's to replace.
+// local under another spelling of its name or of a directory's, tracked or
+// not, which was written after the removal. A file spelled as local is the
+// removed one written again, and is local's to replace.
 func (w *Workspace) nameFree(local string) error {
 	fold := core.FoldPath(local)
 	for _, other := range append(keys(w.Files), w.Pending.Add...) {
 		if other == local || contains(w.Pending.Remove, other) || core.FoldPath(other) != fold {
 			continue
 		}
-		what := other
+		// Reverting a rename moves the file back to its old name. Reverting
+		// an addition leaves the file where it is.
+		what, how := other, "rename it with 'wlw mv' first"
 		if from, moved := w.Pending.Moves[other]; moved {
-			what = fmt.Sprintf("%s (renamed from %s)", other, from)
+			what, how = fmt.Sprintf("%s (renamed from %s)", other, from), "rename it with 'wlw mv' or revert it first"
 		}
-		return fmt.Errorf("cannot bring back %s: %s differs from it only in letter case or Unicode normalisation; rename it with 'wlw mv' or revert it first", local, what)
+		return fmt.Errorf("cannot bring back %s: %s differs from it only in letter case or Unicode normalisation; %s", local, what, how)
 	}
 	if _, err := w.lstat(local); err != nil {
 		return nil // nothing is there to replace
 	}
-	dir, leaf := pathpkg.Split(local)
-	dir = strings.TrimSuffix(dir, "/")
-	names, err := listed(w.Abs(dir))
-	if err != nil {
-		return err
-	}
-	if names[leaf] {
-		return nil
-	}
-	there := "another file"
-	for name := range names {
-		if core.FoldPath(name) == core.FoldPath(leaf) {
-			there = pathpkg.Join(dir, name)
+	// The path as the file system spells it, one directory at a time.
+	parts := strings.Split(local, "/")
+	there := make([]string, len(parts))
+	for i, part := range parts {
+		names, err := listed(w.Abs(strings.Join(parts[:i], "/")))
+		if err != nil {
+			return err
+		}
+		there[i] = part
+		if names[part] {
+			continue
+		}
+		there[i] = "" // some other name the file system takes for this one
+		for name := range names {
+			if core.FoldPath(name) == core.FoldPath(part) {
+				there[i] = name
+			}
+		}
+		if there[i] == "" {
+			return fmt.Errorf("cannot bring back %s: another file is in its place; move it away first", local)
 		}
 	}
-	return fmt.Errorf("cannot bring back %s: %s is in its place, and the two names are one file here; move it away first", local, there)
+	if spelled := strings.Join(there, "/"); spelled != local {
+		return fmt.Errorf("cannot bring back %s: %s is in its place, and the two names are one file here; move it away first", local, spelled)
+	}
+	return nil
 }
 
 // composeName renames a file whose name is not in NFC to its NFC form and
@@ -2042,6 +2055,12 @@ func (w *Workspace) Revert(locals []string) (done []string, err error) {
 			data, err := w.Remote.Blob(w.Cache, m.Blob)
 			if err != nil {
 				return done, err
+			}
+			if contains(w.Pending.Remove, l) {
+				// Looked at again: the download took time.
+				if err := w.nameFree(l); err != nil {
+					return done, err
+				}
 			}
 			if err := w.writeFile(l, data, mine[l], m.Exec); err != nil {
 				return done, err

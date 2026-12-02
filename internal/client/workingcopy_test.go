@@ -1250,7 +1250,10 @@ func TestARemovedFileDoesNotComeBackOverAnother(t *testing.T) {
 				if got := statusOf(t, b); got != before {
 					t.Fatalf("status %q, want %q", got, before)
 				}
-				if err := back(); err == nil || !strings.Contains(err.Error(), "cannot bring back foo.sas: FOO.sas") {
+				// Reverting an addition would leave the file where it is.
+				err := back()
+				if err == nil || !strings.Contains(err.Error(), "cannot bring back foo.sas: FOO.sas") ||
+					strings.Contains(err.Error(), "or revert it") != (taker == "renamed") {
 					t.Fatalf("%s answered %v, want it refused because of FOO.sas", how, err)
 				}
 				holds("FOO.sas", bobs)
@@ -1275,60 +1278,68 @@ func TestARemovedFileDoesNotComeBackOverAnother(t *testing.T) {
 }
 
 // Where letter case is not told apart, a file written under another
-// spelling of a removed file's name is in the removed file's place, also
-// when it was never added. 'wlw revert' and 'wlw resolve --theirs' of the
-// removed file wrote over it. They are refused until it is moved away.
+// spelling of a removed file's name, or of its directory's, is in the
+// removed file's place, also when it was never added. 'wlw revert' and
+// 'wlw resolve --theirs' of the removed file wrote over it. They are refused
+// until it is moved away.
 func TestARemovedFileDoesNotComeBackOverAnUntrackedFile(t *testing.T) {
-	s, srv := twoUsers(t)
-	a := newWorkspace(t, s, srv, "alice", "S/CSR")
-	if !foldsCase(a.Dir) {
-		t.Skip("this file system tells letter case apart")
-	}
-	write(t, a, "foo.sas", "data foo; run;\n", 0o644)
-	if _, err := a.Add([]string{"foo.sas"}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := a.Commit("add", nil, true); err != nil {
-		t.Fatal(err)
-	}
-	b := newWorkspace(t, s, srv, "bob", "S/CSR")
-	if err := b.Remove([]string{"foo.sas"}, false); err != nil {
-		t.Fatal(err)
-	}
-	write(t, b, "FOO.sas", "bob's own work\n", 0o644)
-	refused := func(what string, err error) {
-		t.Helper()
-		if err == nil || !strings.Contains(err.Error(), "FOO.sas is in its place") {
-			t.Fatalf("%s answered %v, want it refused because of FOO.sas", what, err)
-		}
-		if got, _ := os.ReadFile(b.Abs("FOO.sas")); string(got) != "bob's own work\n" {
-			t.Fatalf("after a refused %s FOO.sas holds %q", what, got)
-		}
-	}
-	_, err := b.Revert([]string{"foo.sas"})
-	refused("revert", err)
-	if _, err := a.Lock([]string{"foo.sas"}, ""); err != nil {
-		t.Fatal(err)
-	}
-	write(t, a, "foo.sas", "data foo; set x; run;\n", 0o644)
-	if _, err := a.Commit("change", nil, true); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := b.Update(0); err != nil {
-		t.Fatal(err)
-	}
-	refused("resolve --theirs", b.Resolve("foo.sas", "theirs"))
-	if err := os.Rename(b.Abs("FOO.sas"), b.Abs("kept.sas")); err != nil {
-		t.Fatal(err)
-	}
-	if err := b.Resolve("foo.sas", "theirs"); err != nil {
-		t.Fatal(err)
-	}
-	if got, _ := os.ReadFile(b.Abs("foo.sas")); string(got) != "data foo; set x; run;\n" {
-		t.Fatalf("foo.sas holds %q", got)
-	}
-	if got := statusOf(t, b); got != "? kept.sas" {
-		t.Fatalf("status %q", got)
+	for _, tc := range []struct{ removed, written, top, kept string }{
+		{"foo.sas", "FOO.sas", "FOO.sas", "? kept"},
+		{"adam/adsl.sas", "ADAM/adsl.sas", "ADAM", "? kept/adsl.sas"},
+	} {
+		t.Run(tc.written, func(t *testing.T) {
+			s, srv := twoUsers(t)
+			a := newWorkspace(t, s, srv, "alice", "S/CSR")
+			if !foldsCase(a.Dir) {
+				t.Skip("this file system tells letter case apart")
+			}
+			write(t, a, tc.removed, "data one; run;\n", 0o644)
+			if _, err := a.Add([]string{tc.removed}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := a.Commit("add", nil, true); err != nil {
+				t.Fatal(err)
+			}
+			b := newWorkspace(t, s, srv, "bob", "S/CSR")
+			if err := b.Remove([]string{tc.removed}, false); err != nil {
+				t.Fatal(err)
+			}
+			write(t, b, tc.written, "bob's own work\n", 0o644)
+			refused := func(what string, err error) {
+				t.Helper()
+				if err == nil || !strings.Contains(err.Error(), tc.written+" is in its place") {
+					t.Fatalf("%s answered %v, want it refused because of %s", what, err, tc.written)
+				}
+				if got, _ := os.ReadFile(b.Abs(tc.written)); string(got) != "bob's own work\n" {
+					t.Fatalf("after a refused %s %s holds %q", what, tc.written, got)
+				}
+			}
+			_, err := b.Revert([]string{tc.removed})
+			refused("revert", err)
+			if _, err := a.Lock([]string{tc.removed}, ""); err != nil {
+				t.Fatal(err)
+			}
+			write(t, a, tc.removed, "data two; run;\n", 0o644)
+			if _, err := a.Commit("change", nil, true); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := b.Update(0); err != nil {
+				t.Fatal(err)
+			}
+			refused("resolve --theirs", b.Resolve(tc.removed, "theirs"))
+			if err := os.Rename(b.Abs(tc.top), b.Abs("kept")); err != nil {
+				t.Fatal(err)
+			}
+			if err := b.Resolve(tc.removed, "theirs"); err != nil {
+				t.Fatal(err)
+			}
+			if got, _ := os.ReadFile(b.Abs(tc.removed)); string(got) != "data two; run;\n" {
+				t.Fatalf("%s holds %q", tc.removed, got)
+			}
+			if got := statusOf(t, b); got != tc.kept {
+				t.Fatalf("status %q, want %q", got, tc.kept)
+			}
+		})
 	}
 }
 

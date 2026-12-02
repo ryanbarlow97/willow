@@ -198,7 +198,7 @@ Nothing is pushed to `main` directly. Then:
    request, or rebase and force-push.
 
 A change is merged, by squashing, when a code owner (see the file
-[CODEOWNERS](../CODEOWNERS)) has approved it, the checks pass and the
+[CODEOWNERS](../.github/CODEOWNERS)) has approved it, the checks pass and the
 branch is up to date. The maintainer may ask for a change to be split
 or reworded, and may decline a change that does not fit the project
 even when the code is good; waiting for the issue to be labelled

@@ -6,6 +6,8 @@ import (
 	"io/fs"
 	"os"
 	"time"
+
+	"github.com/ryanbarlow97/willow/compat"
 )
 
 // The working copy lock serialises wlw commands on one workspace, as git's
@@ -20,13 +22,6 @@ import (
 
 // wcLockWait is how long a command waits for another to finish.
 var wcLockWait = 30 * time.Second
-
-// errLockBusy is returned by tryLock when another process holds the lock.
-var errLockBusy = errors.New("working copy lock is held")
-
-// errLockUnsupported is returned by tryLock on file systems without locking
-// (some network shares); the command then runs unlocked, as before.
-var errLockUnsupported = errors.New("file locking is not supported here")
 
 // acquire takes the workspace's lock, waiting up to wcLockWait.
 func (w *Workspace) acquire() error {
@@ -49,15 +44,16 @@ func (w *Workspace) acquire() error {
 	}
 	deadline := time.Now().Add(wcLockWait)
 	for {
-		err := tryLock(f, exclusive)
+		err := compat.TryLock(f, exclusive)
 		switch {
 		case err == nil:
 			w.lock = f
 			return nil
-		case errors.Is(err, errLockUnsupported):
+		case errors.Is(err, compat.ErrLockUnsupported):
+			// Some network shares cannot lock: run unlocked, as before.
 			f.Close()
 			return nil
-		case !errors.Is(err, errLockBusy):
+		case !errors.Is(err, compat.ErrLockBusy):
 			f.Close()
 			return fmt.Errorf("locking the workspace: %w", err)
 		case time.Now().After(deadline):

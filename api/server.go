@@ -466,15 +466,11 @@ func (s *Server) file(w http.ResponseWriter, r *http.Request, _ *store.User, a *
 	if err := a.Require(p); err != nil {
 		return err
 	}
-	data, e, err := s.Store.ReadFile(p, qInt(r, "rev"))
+	e, err := s.Store.Stat(p, qInt(r, "rev"))
 	if err != nil {
 		return err
 	}
-	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("X-Willow-Rev", strconv.FormatInt(e.Rev, 10))
-	w.Header().Set("X-Willow-Blob", e.Blob)
-	w.Write(data)
-	return nil
+	return s.sendObject(w, e.Blob, "X-Willow-Rev", strconv.FormatInt(e.Rev, 10), "X-Willow-Blob", e.Blob)
 }
 
 func (s *Server) missing(w http.ResponseWriter, r *http.Request, u *store.User, _ *store.Access) error {
@@ -496,17 +492,39 @@ func (s *Server) putBlob(w http.ResponseWriter, r *http.Request, u *store.User, 
 	if !core.IsHash(h) {
 		return core.BadRequest("invalid object id")
 	}
-	data, err := io.ReadAll(io.LimitReader(r.Body, MaxBlobSize+1))
+	// The upload goes to disk as it arrives: the server holds none of it.
+	err := s.Store.PutBlobFrom(u, h, http.MaxBytesReader(w, r.Body, blobLimit))
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		return core.BadRequest("file exceeds %d MiB; datasets and outputs belong outside Willow", MaxBlobSize>>20)
+	}
 	if err != nil {
 		return err
 	}
-	if len(data) > MaxBlobSize {
-		return core.BadRequest("file exceeds %d MiB; datasets and outputs belong outside Willow", MaxBlobSize>>20)
-	}
-	if err := s.Store.PutBlob(u, h, data); err != nil {
+	w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
+// blobLimit is MaxBlobSize, as a variable for a test to lower.
+var blobLimit int64 = MaxBlobSize
+
+// sendObject answers with the content of object h, read as it is sent, under
+// the given headers, which an answer that is an error does not get.
+func (s *Server) sendObject(w http.ResponseWriter, h string, header ...string) error {
+	obj, size, err := s.Store.Blobs.Open(h)
+	if err != nil {
 		return err
 	}
-	w.WriteHeader(http.StatusNoContent)
+	defer obj.Close()
+	for i := 0; i+1 < len(header); i += 2 {
+		w.Header().Set(header[i], header[i+1])
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+	// If the copy fails, part of the object is sent and no error can follow
+	// it. The response is then shorter than the length it announced, which
+	// ends the connection, so the client does not take it for whole.
+	io.Copy(w, obj)
 	return nil
 }
 
@@ -515,14 +533,7 @@ func (s *Server) getBlob(w http.ResponseWriter, r *http.Request, _ *store.User, 
 	if !s.Store.CanReadBlob(a, h) {
 		return core.NotFound("object %s not found", h)
 	}
-	data, err := s.Store.Blobs.Get(h)
-	if err != nil {
-		return err
-	}
-	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
-	w.Write(data)
-	return nil
+	return s.sendObject(w, h, "Cache-Control", "private, max-age=31536000, immutable")
 }
 
 func (s *Server) commit(w http.ResponseWriter, r *http.Request, u *store.User, a *store.Access) error {

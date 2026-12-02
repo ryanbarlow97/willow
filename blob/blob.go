@@ -7,6 +7,9 @@ package blob
 import (
 	"bytes"
 	"compress/zlib"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -40,38 +43,37 @@ func (s *Store) Has(h string) bool {
 // that references the hash can never outlive the content after a crash.
 func (s *Store) Put(data []byte) (string, error) {
 	h := core.HashBytes(data)
-	dst := s.path(h)
-	dir := filepath.Dir(dst)
-	// An object that is already there is kept only if it is still intact:
-	// uploading the right bytes again repairs a damaged one.
-	damaged := false
-	if s.Has(h) {
-		if _, err := s.Get(h); err == nil {
-			// Another writer may still be flushing this object's directories.
-			if err := s.syncChain(dir); err != nil {
-				return "", err
-			}
-			return h, nil
+	if s.Has(h) && s.Verify(h) == nil {
+		// Another writer may still be flushing this object's directories.
+		if err := s.syncChain(filepath.Dir(s.path(h))); err != nil {
+			return "", err
 		}
-		damaged = true
+		return h, nil
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if _, err := s.PutFrom(h, bytes.NewReader(data)); err != nil {
 		return "", err
 	}
-	var buf bytes.Buffer
-	zw, err := zlib.NewWriterLevel(&buf, zlib.BestSpeed)
+	return h, nil
+}
+
+// PutFrom stores what r yields as the object want and returns its size. It
+// holds none of it in memory: the bytes pass through the hash and the
+// compressor into a temporary file, which becomes the object only if they
+// hash to want. It is as durable as Put.
+func (s *Store) PutFrom(want string, r io.Reader) (int64, error) {
+	if !core.IsHash(want) {
+		return 0, core.BadRequest("invalid object id %q", want)
+	}
+	// Copied piece by piece, whatever r is: a reader that can write itself
+	// out would hand over all it holds at once.
+	r = struct{ io.Reader }{r}
+	dst := s.path(want)
+	dir := filepath.Dir(dst)
+	// Made beside the fan-out directories, which content that turns out
+	// not to be the object then never adds to.
+	tmp, err := os.CreateTemp(s.root, ".tmp-*")
 	if err != nil {
-		return "", err
-	}
-	if _, err := zw.Write(data); err != nil {
-		return "", err
-	}
-	if err := zw.Close(); err != nil {
-		return "", err
-	}
-	tmp, err := os.CreateTemp(dir, ".tmp-*")
-	if err != nil {
-		return "", err
+		return 0, err
 	}
 	ok := false
 	defer func() {
@@ -80,31 +82,58 @@ func (s *Store) Put(data []byte) (string, error) {
 			os.Remove(tmp.Name())
 		}
 	}()
-	if _, err := tmp.Write(buf.Bytes()); err != nil {
-		return "", err
+	zw, err := zlib.NewWriterLevel(tmp, zlib.BestSpeed)
+	if err != nil {
+		return 0, err
+	}
+	sum := sha256.New()
+	n, err := io.Copy(io.MultiWriter(sum, zw), r)
+	if err != nil {
+		return 0, err
+	}
+	if err := zw.Close(); err != nil {
+		return 0, err
+	}
+	// What arrived is checked before the store is looked at, so content
+	// that is not the object learns nothing about the object.
+	if got := hex.EncodeToString(sum.Sum(nil)); got != want {
+		return 0, core.BadRequest("content hash mismatch: expected %s, got %s", want, got)
+	}
+	// An object that is already there is kept only if it is still intact:
+	// uploading the right bytes again repairs a damaged one.
+	damaged := false
+	if s.Has(want) {
+		if s.Verify(want) == nil {
+			// Another writer may still be flushing this object's directories.
+			return n, s.syncChain(dir)
+		}
+		damaged = true
 	}
 	if err := tmp.Sync(); err != nil {
-		return "", err
+		return 0, err
 	}
 	if err := tmp.Close(); err != nil {
-		return "", err
+		return 0, err
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return 0, err
 	}
 	if err := os.Rename(tmp.Name(), dst); err != nil {
 		// A concurrent writer may have stored the same object first
 		// (renaming over an existing file fails on Windows). A damaged
 		// object that could not be replaced is still damaged.
-		if !damaged && s.Has(h) {
+		if !damaged && s.Has(want) {
 			os.Remove(tmp.Name())
 			ok = true
-			return h, nil
+			return n, nil
 		}
-		return "", err
+		return 0, err
 	}
 	ok = true
 	if err := s.syncChain(dir); err != nil {
-		return "", err
+		return 0, err
 	}
-	return h, nil
+	return n, nil
 }
 
 // syncChain flushes an object's directory entry and the fan-out directories
@@ -144,14 +173,8 @@ func (s *Store) PutVerified(want string, data []byte) error {
 // Get returns an object's content, and fails if it no longer hashes to its
 // name: a damaged object is never handed out as the content it replaced.
 func (s *Store) Get(h string) ([]byte, error) {
-	if !core.IsHash(h) {
-		return nil, core.BadRequest("invalid object id %q", h)
-	}
-	f, err := os.Open(s.path(h))
+	f, err := s.open(h)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, core.NotFound("object %s not found", h)
-		}
 		return nil, err
 	}
 	defer f.Close()
@@ -170,8 +193,76 @@ func (s *Store) Get(h string) ([]byte, error) {
 	return data, nil
 }
 
+func (s *Store) open(h string) (*os.File, error) {
+	if !core.IsHash(h) {
+		return nil, core.BadRequest("invalid object id %q", h)
+	}
+	f, err := os.Open(s.path(h))
+	if os.IsNotExist(err) {
+		return nil, core.NotFound("object %s not found", h)
+	}
+	return f, err
+}
+
+// check reads an object through once, without holding it, and returns its
+// size if it still hashes to its name.
+func check(f *os.File, h string) (int64, error) {
+	zr, err := zlib.NewReader(f)
+	if err != nil {
+		return 0, fmt.Errorf("object %s corrupt: %w", h, err)
+	}
+	defer zr.Close()
+	sum := sha256.New()
+	n, err := io.Copy(sum, zr)
+	if err != nil {
+		return 0, fmt.Errorf("object %s corrupt: %w", h, err)
+	}
+	if hex.EncodeToString(sum.Sum(nil)) != h {
+		return 0, fmt.Errorf("object %s content does not match its hash", h)
+	}
+	return n, nil
+}
+
 // Verify re-reads an object and checks it still hashes to its name.
 func (s *Store) Verify(h string) error {
-	_, err := s.Get(h)
+	f, err := s.open(h)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, err = check(f, h)
 	return err
+}
+
+// Open returns an object's content as a stream, and its size, for content
+// that need not be held in memory. Like Get it hands out nothing of a damaged
+// object: the object is read through and checked before Open returns.
+func (s *Store) Open(h string) (io.ReadCloser, int64, error) {
+	f, err := s.open(h)
+	if err != nil {
+		return nil, 0, err
+	}
+	n, err := check(f, h)
+	if err == nil {
+		_, err = f.Seek(0, io.SeekStart)
+	}
+	var zr io.ReadCloser
+	if err == nil {
+		zr, err = zlib.NewReader(f)
+	}
+	if err != nil {
+		f.Close()
+		return nil, 0, err
+	}
+	return &object{zr, f}, n, nil
+}
+
+// object is an open object: the inflating reader and the file under it.
+type object struct {
+	io.ReadCloser
+	f *os.File
+}
+
+func (o *object) Close() error {
+	return errors.Join(o.ReadCloser.Close(), o.f.Close())
 }

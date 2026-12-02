@@ -1,10 +1,12 @@
 package store
 
 import (
+	"bytes"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"sort"
 	"strings"
 
@@ -115,10 +117,17 @@ type Entry struct {
 // PutBlob stores content uploaded by u after checking its hash, and records
 // that u possesses it (see canAttach).
 func (s *Store) PutBlob(u *User, hash string, data []byte) error {
+	return s.PutBlobFrom(u, hash, bytes.NewReader(data))
+}
+
+// PutBlobFrom is PutBlob for content that arrives as a stream, as an upload
+// does: it is stored as it is read and never held in memory whole.
+func (s *Store) PutBlobFrom(u *User, hash string, r io.Reader) error {
 	if err := requireWriter(u); err != nil {
 		return err
 	}
-	if err := s.Blobs.PutVerified(hash, data); err != nil {
+	size, err := s.Blobs.PutFrom(hash, r)
+	if err != nil {
 		return err
 	}
 	// Recorded in a write transaction like every other write, which waits
@@ -126,7 +135,7 @@ func (s *Store) PutBlob(u *User, hash string, data []byte) error {
 	// would hold a connection while it waited for the database's write
 	// lock, and a commit's worth of uploads would leave none for anyone.
 	return s.tx(func(t *sql.Tx) error {
-		if _, err := t.Exec("INSERT OR IGNORE INTO blobs(hash, size, created_at) VALUES (?,?,?)", hash, len(data), core.Now()); err != nil {
+		if _, err := t.Exec("INSERT OR IGNORE INTO blobs(hash, size, created_at) VALUES (?,?,?)", hash, size, core.Now()); err != nil {
 			return err
 		}
 		_, err := t.Exec("INSERT OR IGNORE INTO blob_uploads(hash, user_id) VALUES (?,?)", hash, u.ID)

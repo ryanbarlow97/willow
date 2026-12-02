@@ -1612,6 +1612,12 @@ func (w *Workspace) Resolve(local, mode string) error {
 			}
 			delete(w.Files, local)
 		} else {
+			if contains(w.Pending.Remove, local) {
+				// The server's file comes back where you removed one.
+				if err := w.nameFree(local); err != nil {
+					return fmt.Errorf("%w; 'wlw resolve --mine %s' keeps your deletion", err, local)
+				}
+			}
 			data, err := w.Remote.Blob(w.Cache, c.ServerBlob)
 			if err != nil {
 				return err
@@ -1630,7 +1636,11 @@ func (w *Workspace) Resolve(local, mode string) error {
 		if err != nil {
 			return err
 		}
-		if c.Kind != "delete" || fileExists(w.Abs(local)) {
+		// A file you removed stays removed, and has no file to keep: one
+		// at its name now was written since, or is another file that has
+		// the name in another spelling, and neither is this one to make
+		// read-only.
+		if !contains(w.Pending.Remove, local) && (c.Kind != "delete" || fileExists(w.Abs(local))) {
 			if err := w.setWritable(local, mine[local]); err != nil {
 				return err
 			}
@@ -1762,6 +1772,52 @@ func (w *Workspace) renamedTo(p string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// nameFree refuses to bring back local, a file removed here, when its name
+// is no longer free. 'wlw rm' gave the name up, and Add and Move let another
+// file take any spelling of it: where letter case is not told apart that
+// file is the one a write to local replaces, and the edits in it were lost
+// to 'wlw resolve --theirs' and 'wlw revert' of the removed file. The name
+// is taken by a file tracked, renamed or added here that differs from local
+// only in letter case or Unicode normalisation. That is asked of the names
+// and not of the disk, on every file system: the repository holds one of the
+// two, and a renamed file can sit in the removed one's directory, spelled as
+// the removed one was. It is also taken by a file the file system has at
+// local under another spelling, tracked or not, which was written after the
+// removal. A file spelled as local is the removed one written again, and
+// is local's to replace.
+func (w *Workspace) nameFree(local string) error {
+	fold := core.FoldPath(local)
+	for _, other := range append(keys(w.Files), w.Pending.Add...) {
+		if other == local || contains(w.Pending.Remove, other) || core.FoldPath(other) != fold {
+			continue
+		}
+		what := other
+		if from, moved := w.Pending.Moves[other]; moved {
+			what = fmt.Sprintf("%s (renamed from %s)", other, from)
+		}
+		return fmt.Errorf("cannot bring back %s: %s differs from it only in letter case or Unicode normalisation; rename it with 'wlw mv' or revert it first", local, what)
+	}
+	if _, err := w.lstat(local); err != nil {
+		return nil // nothing is there to replace
+	}
+	dir, leaf := pathpkg.Split(local)
+	dir = strings.TrimSuffix(dir, "/")
+	names, err := listed(w.Abs(dir))
+	if err != nil {
+		return err
+	}
+	if names[leaf] {
+		return nil
+	}
+	there := "another file"
+	for name := range names {
+		if core.FoldPath(name) == core.FoldPath(leaf) {
+			there = pathpkg.Join(dir, name)
+		}
+	}
+	return fmt.Errorf("cannot bring back %s: %s is in its place, and the two names are one file here; move it away first", local, there)
 }
 
 // composeName renames a file whose name is not in NFC to its NFC form and
@@ -1910,6 +1966,11 @@ func (w *Workspace) Revert(locals []string) (done []string, err error) {
 		}
 		if from, moved := w.Pending.Moves[l]; moved {
 			if err := w.renameObstructed(l, from); err != nil {
+				return nil, err
+			}
+		}
+		if contains(w.Pending.Remove, l) {
+			if err := w.nameFree(l); err != nil {
 				return nil, err
 			}
 		}

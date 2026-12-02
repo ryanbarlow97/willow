@@ -1,6 +1,7 @@
 package client
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1170,5 +1171,204 @@ func TestUpdateAllowsARenameOntoARemovedName(t *testing.T) {
 	}
 	if got, _ := serverFile(t, s, "S/CSR/ADSL.sas"); got != "data dm; run;\n" {
 		t.Fatalf("the server has %q", got)
+	}
+}
+
+// A file removed here gives its name up, and another file may take another
+// spelling of it: one renamed to it, or added under it. Where letter case is
+// not told apart, that file is the one a write to the removed name replaces.
+// 'wlw resolve --theirs' and 'wlw revert' of the removed file wrote over it,
+// and the edits in it were lost. Both are refused until the name is free
+// again, on every file system: the repository holds one of the two names.
+func TestARemovedFileDoesNotComeBackOverAnother(t *testing.T) {
+	const (
+		first   = "data foo; run;\n"
+		changed = "data foo; set x; run;\n"
+		bobs    = "bob's own work\n"
+	)
+	takers := map[string]struct {
+		take   func(t *testing.T, b *Workspace)
+		status string // of the file that took the name, under the name given
+	}{
+		"renamed": {func(t *testing.T, b *Workspace) {
+			if err := b.Move("bar.sas", "FOO.sas"); err != nil {
+				t.Fatal(err)
+			}
+			write(t, b, "FOO.sas", bobs, 0o644)
+		}, "R %s <bar.sas"},
+		"added": {func(t *testing.T, b *Workspace) {
+			write(t, b, "FOO.sas", bobs, 0o644)
+			if _, err := b.Add([]string{"FOO.sas"}); err != nil {
+				t.Fatal(err)
+			}
+		}, "A %s"},
+	}
+	for _, how := range []string{"resolve --theirs", "revert"} {
+		for _, taker := range []string{"renamed", "added"} {
+			t.Run(how+" over a file "+taker, func(t *testing.T) {
+				s, srv := twoUsers(t)
+				a := newWorkspace(t, s, srv, "alice", "S/CSR")
+				write(t, a, "foo.sas", first, 0o644)
+				write(t, a, "bar.sas", "data bar; run;\n", 0o644)
+				if _, err := a.Add([]string{"foo.sas", "bar.sas"}); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := a.Commit("add", nil, true); err != nil {
+					t.Fatal(err)
+				}
+				b := newWorkspace(t, s, srv, "bob", "S/CSR")
+				if err := b.Remove([]string{"foo.sas"}, false); err != nil {
+					t.Fatal(err)
+				}
+				takers[taker].take(t, b)
+				removed, want := "D foo.sas", first
+				back := func() error {
+					_, err := b.Revert([]string{"foo.sas"})
+					return err
+				}
+				if how == "resolve --theirs" {
+					if _, err := a.Lock([]string{"foo.sas"}, ""); err != nil {
+						t.Fatal(err)
+					}
+					write(t, a, "foo.sas", changed, 0o644)
+					if _, err := a.Commit("change", nil, true); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := b.Update(0); err != nil {
+						t.Fatal(err)
+					}
+					removed, want = "C foo.sas", changed
+					back = func() error { return b.Resolve("foo.sas", "theirs") }
+				}
+				holds := func(name, content string) {
+					t.Helper()
+					if got, err := os.ReadFile(b.Abs(name)); err != nil || string(got) != content {
+						t.Fatalf("%s holds %q (%v), want %q", name, got, err, content)
+					}
+				}
+				before := fmt.Sprintf(takers[taker].status, "FOO.sas") + ", " + removed
+				if got := statusOf(t, b); got != before {
+					t.Fatalf("status %q, want %q", got, before)
+				}
+				if err := back(); err == nil || !strings.Contains(err.Error(), "cannot bring back foo.sas: FOO.sas") {
+					t.Fatalf("%s answered %v, want it refused because of FOO.sas", how, err)
+				}
+				holds("FOO.sas", bobs)
+				if got := statusOf(t, b); got != before {
+					t.Fatalf("a refused %s left status %q, want %q", how, got, before)
+				}
+				// Under another name the file is out of the way.
+				if err := b.Move("FOO.sas", "baz.sas"); err != nil {
+					t.Fatal(err)
+				}
+				if err := back(); err != nil {
+					t.Fatal(err)
+				}
+				holds("foo.sas", want)
+				holds("baz.sas", bobs)
+				if got, want := statusOf(t, b), fmt.Sprintf(takers[taker].status, "baz.sas"); got != want {
+					t.Fatalf("status %q, want %q", got, want)
+				}
+			})
+		}
+	}
+}
+
+// Where letter case is not told apart, a file written under another
+// spelling of a removed file's name is in the removed file's place, also
+// when it was never added. 'wlw revert' and 'wlw resolve --theirs' of the
+// removed file wrote over it. They are refused until it is moved away.
+func TestARemovedFileDoesNotComeBackOverAnUntrackedFile(t *testing.T) {
+	s, srv := twoUsers(t)
+	a := newWorkspace(t, s, srv, "alice", "S/CSR")
+	if !foldsCase(a.Dir) {
+		t.Skip("this file system tells letter case apart")
+	}
+	write(t, a, "foo.sas", "data foo; run;\n", 0o644)
+	if _, err := a.Add([]string{"foo.sas"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Commit("add", nil, true); err != nil {
+		t.Fatal(err)
+	}
+	b := newWorkspace(t, s, srv, "bob", "S/CSR")
+	if err := b.Remove([]string{"foo.sas"}, false); err != nil {
+		t.Fatal(err)
+	}
+	write(t, b, "FOO.sas", "bob's own work\n", 0o644)
+	refused := func(what string, err error) {
+		t.Helper()
+		if err == nil || !strings.Contains(err.Error(), "FOO.sas is in its place") {
+			t.Fatalf("%s answered %v, want it refused because of FOO.sas", what, err)
+		}
+		if got, _ := os.ReadFile(b.Abs("FOO.sas")); string(got) != "bob's own work\n" {
+			t.Fatalf("after a refused %s FOO.sas holds %q", what, got)
+		}
+	}
+	_, err := b.Revert([]string{"foo.sas"})
+	refused("revert", err)
+	if _, err := a.Lock([]string{"foo.sas"}, ""); err != nil {
+		t.Fatal(err)
+	}
+	write(t, a, "foo.sas", "data foo; set x; run;\n", 0o644)
+	if _, err := a.Commit("change", nil, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Update(0); err != nil {
+		t.Fatal(err)
+	}
+	refused("resolve --theirs", b.Resolve("foo.sas", "theirs"))
+	if err := os.Rename(b.Abs("FOO.sas"), b.Abs("kept.sas")); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Resolve("foo.sas", "theirs"); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(b.Abs("foo.sas")); string(got) != "data foo; set x; run;\n" {
+		t.Fatalf("foo.sas holds %q", got)
+	}
+	if got := statusOf(t, b); got != "? kept.sas" {
+		t.Fatalf("status %q", got)
+	}
+}
+
+// 'wlw resolve --mine' on a file removed here keeps the removal, so there is
+// no file of yours to keep. A file at the name was written after the removal,
+// or is another file that has the name in another spelling where letter case
+// is not told apart. It was made read-only, as a kept file without its lock
+// is.
+func TestResolveMineLeavesAFileAtARemovedNameAlone(t *testing.T) {
+	s, srv := twoUsers(t)
+	a := newWorkspace(t, s, srv, "alice", "S/CSR")
+	write(t, a, "foo.sas", "data foo; run;\n", 0o644)
+	if _, err := a.Add([]string{"foo.sas"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Commit("add", nil, true); err != nil {
+		t.Fatal(err)
+	}
+	b := newWorkspace(t, s, srv, "bob", "S/CSR")
+	if err := b.Remove([]string{"foo.sas"}, false); err != nil {
+		t.Fatal(err)
+	}
+	write(t, b, "foo.sas", "written again\n", 0o644)
+	if _, err := a.Lock([]string{"foo.sas"}, ""); err != nil {
+		t.Fatal(err)
+	}
+	write(t, a, "foo.sas", "data foo; set x; run;\n", 0o644)
+	if _, err := a.Commit("change", nil, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Update(0); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Resolve("foo.sas", "mine"); err != nil {
+		t.Fatal(err)
+	}
+	if got := statusOf(t, b); got != "D foo.sas" {
+		t.Fatalf("status %q", got)
+	}
+	if st, err := os.Stat(b.Abs("foo.sas")); err != nil || st.Mode().Perm()&0o200 == 0 {
+		t.Fatalf("the file written at the removed name is read-only, or gone (%v)", err)
 	}
 }

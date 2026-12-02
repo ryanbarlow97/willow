@@ -24,7 +24,9 @@ file, so talk to the other author before choosing.
 
 `--theirs`
 :   Take the server version. Your local changes are discarded, and any scheduled addition or
-    removal of the file is cancelled.
+    removal of the file is cancelled. A file you removed is not brought back while another
+    file has its name in another letter case: one you renamed or added, or, on Windows and
+    macOS, any file written in its place. Rename that file or move it away first.
 
 `--mine`
 :   Keep your local file and base it on the server version, so it shows as modified and your

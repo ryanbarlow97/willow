@@ -4,9 +4,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/ryanbarlow97/willow/api"
@@ -603,5 +605,223 @@ func TestUpdateKeepsAFileWrittenAfterRemove(t *testing.T) {
 	}
 	if got := statusOf(t, b); got != "? notes.sas, ? same.sas" {
 		t.Fatalf("status after the update: %q", got)
+	}
+}
+
+// An update checks a file, downloads the new version and writes it. A file
+// saved in between, by an editor that was open all along, is a local change:
+// it stays, and the server's version arrives as a conflict.
+func TestUpdateKeepsASaveMadeDuringTheDownload(t *testing.T) {
+	s, _ := twoUsers(t)
+	// during holds, by object, what happens here while it is downloaded.
+	var during sync.Map
+	h := http.StripPrefix("/api/v1", (&api.Server{Store: s}).Handler())
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/", func(rw http.ResponseWriter, r *http.Request) {
+		if f, ok := during.LoadAndDelete(path.Base(r.URL.Path)); ok && r.Method == "GET" {
+			f.(func())()
+		}
+		h.ServeHTTP(rw, r)
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	commitAs(t, s, "alice", "S/CSR/adsl.sas", "data adsl; run;\n", nil)
+	commitAs(t, s, "alice", "S/CSR/adae.sas", "data adae; run;\n", nil)
+	commitAs(t, s, "alice", "S/CSR/run_all.sh", "sas adsl.sas\n", nil)
+	b := newWorkspace(t, s, srv, "bob", "S/CSR")
+	const adsl, adae, runAll = "data adsl; set dm; run;\n", "data adae; set ae; run;\n", "sas adsl.sas adae.sas\n"
+	commitAs(t, s, "alice", "S/CSR/adsl.sas", adsl, nil)
+	commitAs(t, s, "alice", "S/CSR/adae.sas", adae, nil)
+	commitAs(t, s, "alice", "S/CSR/run_all.sh", runAll, nil)
+
+	// One file is saved with new content while its new version is on the
+	// way, the other with what the server has.
+	during.Store(core.HashBytes([]byte(adsl)), func() { write(t, b, "adsl.sas", "bob's save\n", 0o644) })
+	during.Store(core.HashBytes([]byte(adae)), func() { write(t, b, "adae.sas", adae, 0o644) })
+	want := "adsl.sas"
+	if b.execBits() {
+		// A flag changed meanwhile is a local change too.
+		during.Store(core.HashBytes([]byte(runAll)), func() { os.Chmod(b.Abs("run_all.sh"), 0o755) })
+		want += ",run_all.sh"
+	}
+	res, err := b.Update(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	during.Range(func(k, _ any) bool {
+		t.Fatalf("object %v was not downloaded, so the test proved nothing", k)
+		return false
+	})
+	if got, _ := os.ReadFile(b.Abs("adsl.sas")); string(got) != "bob's save\n" {
+		t.Fatalf("the save was written over: %q", got)
+	}
+	if strings.Join(res.Conflicts, ",") != want {
+		t.Fatalf("conflicts %v, want %s", res.Conflicts, want)
+	}
+	if got, _ := os.ReadFile(b.Abs("adae.sas")); string(got) != adae || strings.Contains(statusOf(t, b), "adae.sas") {
+		t.Fatalf("adae.sas holds %q, status %q; want the server's version, unchanged", got, statusOf(t, b))
+	}
+}
+
+// 'wlw rm' checks every name before it deletes anything. A tracked name that
+// is now a directory is refused, with --force too: the directory is not the
+// file, and the file named before it must not be deleted for nothing.
+func TestRemoveRefusesADirectoryBeforeDeletingAnything(t *testing.T) {
+	s, srv := twoUsers(t)
+	commitAs(t, s, "alice", "S/CSR/a.sas", "a;\n", nil)
+	commitAs(t, s, "alice", "S/CSR/b.sas", "b;\n", nil)
+	w := newWorkspace(t, s, srv, "bob", "S/CSR")
+	os.Chmod(w.Abs("b.sas"), 0o644)
+	os.Remove(w.Abs("b.sas"))
+	os.MkdirAll(w.Abs("b.sas"), 0o755)
+	os.WriteFile(filepath.Join(w.Abs("b.sas"), "notes.txt"), []byte("keep\n"), 0o644)
+	before, _ := os.Stat(w.Abs("b.sas"))
+
+	err := w.Remove([]string{"a.sas", "b.sas"}, true)
+	if err == nil || !strings.Contains(err.Error(), "b.sas is now a directory") {
+		t.Fatalf("rm --force of a directory: %v", err)
+	}
+	if _, err := os.Stat(w.Abs("a.sas")); err != nil {
+		t.Fatalf("a.sas was deleted although the command was refused: %v", err)
+	}
+	if st, err := os.Stat(w.Abs("b.sas")); err != nil || st.Mode() != before.Mode() {
+		t.Fatalf("the directory was touched: %v", err)
+	}
+	if len(w.Pending.Remove) != 0 {
+		t.Fatalf("scheduled %v after a refusal", w.Pending.Remove)
+	}
+}
+
+// When 'wlw rm' cannot delete a file (on Windows, one that a program has
+// open), the files it deleted before that one are saved as scheduled
+// deletions, not left as files that went missing.
+func TestRemoveRecordsWhatItDeleted(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Getuid() == 0 {
+		t.Skip("needs Unix permissions that apply to this user")
+	}
+	s, srv := twoUsers(t)
+	commitAs(t, s, "alice", "S/CSR/a.sas", "a;\n", nil)
+	commitAs(t, s, "alice", "S/CSR/held/b.sas", "b;\n", nil)
+	w := newWorkspace(t, s, srv, "bob", "S/CSR")
+	os.Chmod(w.Abs("held"), 0o555)
+	t.Cleanup(func() { os.Chmod(w.Abs("held"), 0o755) })
+
+	if err := w.Remove([]string{"a.sas", "held/b.sas"}, false); err == nil {
+		t.Fatal("deleting from a read-only directory succeeded")
+	}
+	if _, err := os.Stat(w.Abs("a.sas")); err == nil {
+		t.Fatal("a.sas is still there, so the test proved nothing")
+	}
+	w.Close()
+	saved, err := LoadWorkspace(w.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer saved.Close()
+	if strings.Join(saved.Pending.Remove, ",") != "a.sas" {
+		t.Fatalf("scheduled %v, want a.sas, which was deleted, and not the file that is still there", saved.Pending.Remove)
+	}
+}
+
+// A file you scheduled for deletion that someone else has since made
+// executable is a conflict, as it is when they changed its content: the
+// commit would delete a version you have not seen.
+func TestFlagChangeOverPendingDeleteIsAConflict(t *testing.T) {
+	s, srv := twoUsers(t)
+	commitAs(t, s, "alice", "S/CSR/run_all.sh", "sas adsl.sas\n", nil)
+	w := newWorkspace(t, s, srv, "bob", "S/CSR")
+	if err := w.Remove([]string{"run_all.sh"}, false); err != nil {
+		t.Fatal(err)
+	}
+	exec := true
+	commitAs(t, s, "alice", "S/CSR/run_all.sh", "sas adsl.sas\n", &exec)
+	res, err := w.Update(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(res.Conflicts, ",") != "run_all.sh" {
+		t.Fatalf("conflicts %v, updated %v; want a conflict on run_all.sh", res.Conflicts, res.Updated)
+	}
+	if got := statusOf(t, w); got != "C run_all.sh" {
+		t.Fatalf("status %q", got)
+	}
+}
+
+// 'wlw mv' does not move a file into a directory that is a symbolic link,
+// which add, commit and revert refuse to pass through as well.
+func TestMoveIntoLinkedDirectoryIsRefused(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("creating a symbolic link needs a privilege on Windows")
+	}
+	s, srv := twoUsers(t)
+	commitAs(t, s, "alice", "S/CSR/adsl.sas", "data adsl; run;\n", nil)
+	w := newWorkspace(t, s, srv, "bob", "S/CSR")
+	os.MkdirAll(w.Abs("real"), 0o755)
+	if err := os.Symlink("real", w.Abs("linked")); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Move("adsl.sas", "linked/adsl.sas"); err == nil || !strings.Contains(err.Error(), "symbolically linked") {
+		t.Fatalf("mv into a linked directory: %v", err)
+	}
+	if _, err := os.Stat(w.Abs("adsl.sas")); err != nil {
+		t.Fatalf("the file was moved: %v", err)
+	}
+	if _, moved := w.Pending.Moves["linked/adsl.sas"]; moved {
+		t.Fatal("the rename was recorded")
+	}
+}
+
+// Willow 0.1.0 locked the name as it was typed, so a lock can exist under a
+// spelling no file has. 'wlw unlock' with that spelling releases it; when the
+// file's own name is locked, that is the lock meant.
+func TestUnlockReleasesALockUnderTheTypedSpelling(t *testing.T) {
+	s, srv := twoUsers(t)
+	commitAs(t, s, "alice", "S/CSR/adam/adsl.sas", "data adsl; run;\n", nil)
+	w := newWorkspace(t, s, srv, "bob", "S/CSR")
+	bob, _ := s.UserByName("bob")
+	old := func() {
+		t.Helper()
+		if _, err := s.DB().Exec("INSERT INTO locks (path, user_id, comment, acquired_at) VALUES (?, ?, '', '2026-11-30T09:00:00Z')",
+			"S/CSR/ADAM/adsl.sas", bob.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	locked := func() string {
+		t.Helper()
+		ls, err := s.Locks("S/CSR")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ps []string
+		for _, l := range ls {
+			ps = append(ps, l.Path)
+		}
+		return strings.Join(ps, ",")
+	}
+
+	old()
+	if err := w.Unlock([]string{"ADAM/adsl.sas"}, false, ""); err != nil {
+		t.Fatalf("unlock of the 0.1.0 lock: %v", err)
+	}
+	if got := locked(); got != "" {
+		t.Fatalf("still locked: %s", got)
+	}
+
+	old()
+	if _, err := w.Lock([]string{"adam/adsl.sas"}, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Unlock([]string{"ADAM/adsl.sas"}, false, ""); err != nil {
+		t.Fatal(err)
+	}
+	if got := locked(); got != "S/CSR/ADAM/adsl.sas" {
+		t.Fatalf("locks left: %q, want only the 0.1.0 one", got)
+	}
+	if err := w.Unlock([]string{"ADAM/adsl.sas"}, false, ""); err != nil {
+		t.Fatal(err)
+	}
+	if got := locked(); got != "" {
+		t.Fatalf("still locked: %s", got)
 	}
 }

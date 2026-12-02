@@ -18,14 +18,16 @@ Brings every file in the working copy to the latest revision, or to revision _&l
 Unchanged files are replaced, new files are downloaded, and files deleted on the server are
 removed.
 
-Local edits are never overwritten. If a file changed both locally and on the server (usually
-after a lock was handed over or broken), `update` keeps your bytes, stores the server version
-under `.willow/conflicts/`, and marks the file as conflicted (`C`). A conflicted file cannot be
-committed until you settle it with [wlw-resolve(1)](/docs/wlw-resolve). The conflict kinds are:
+Local edits are never overwritten, and a file is checked again once its new version has been
+downloaded, so a save made in the meantime is kept too. If a file changed both locally and on
+the server (usually after a lock was handed over or broken), `update` keeps your bytes, stores
+the server version under `.willow/conflicts/`, and marks the file as conflicted (`C`). A
+conflicted file cannot be committed until you settle it with
+[wlw-resolve(1)](/docs/wlw-resolve). The conflict kinds are:
 
 `modify`
 :   The file changed on both sides, or you scheduled a removal of a file that has since
-    changed on the server.
+    changed on the server, if only in its executable flag.
 
 `delete`
 :   The file was deleted on the server while you changed it.

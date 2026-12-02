@@ -1250,10 +1250,11 @@ func TestARemovedFileDoesNotComeBackOverAnother(t *testing.T) {
 				if got := statusOf(t, b); got != before {
 					t.Fatalf("status %q, want %q", got, before)
 				}
-				// Reverting an addition would leave the file where it is.
+				// Reverting FOO.sas is not the way out: that discards the
+				// edits in a renamed file, and leaves an added one in place.
 				err := back()
 				if err == nil || !strings.Contains(err.Error(), "cannot bring back foo.sas: FOO.sas") ||
-					strings.Contains(err.Error(), "or revert it") != (taker == "renamed") {
+					!strings.Contains(err.Error(), "'wlw mv'") || strings.Contains(err.Error(), "revert") {
 					t.Fatalf("%s answered %v, want it refused because of FOO.sas", how, err)
 				}
 				holds("FOO.sas", bobs)

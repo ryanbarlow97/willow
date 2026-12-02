@@ -1794,13 +1794,13 @@ func (w *Workspace) nameFree(local string) error {
 		if other == local || contains(w.Pending.Remove, other) || core.FoldPath(other) != fold {
 			continue
 		}
-		// Reverting a rename moves the file back to its old name. Reverting
-		// an addition leaves the file where it is.
-		what, how := other, "rename it with 'wlw mv' first"
+		what := other
 		if from, moved := w.Pending.Moves[other]; moved {
-			what, how = fmt.Sprintf("%s (renamed from %s)", other, from), "rename it with 'wlw mv' or revert it first"
+			what = fmt.Sprintf("%s (renamed from %s)", other, from)
 		}
-		return fmt.Errorf("cannot bring back %s: %s differs from it only in letter case or Unicode normalisation; %s", local, what, how)
+		// Reverting it is not offered: that discards the edits in a
+		// renamed file, and leaves an added one where it is.
+		return fmt.Errorf("cannot bring back %s: %s differs from it only in letter case or Unicode normalisation; rename it with 'wlw mv' first", local, what)
 	}
 	if _, err := w.lstat(local); err != nil {
 		return nil // nothing is there to replace
@@ -1809,7 +1809,8 @@ func (w *Workspace) nameFree(local string) error {
 	parts := strings.Split(local, "/")
 	there := make([]string, len(parts))
 	for i, part := range parts {
-		names, err := listed(w.Abs(strings.Join(parts[:i], "/")))
+		dir := w.Abs(strings.Join(parts[:i], "/"))
+		names, err := listed(dir)
 		if err != nil {
 			return err
 		}
@@ -1817,9 +1818,16 @@ func (w *Workspace) nameFree(local string) error {
 		if names[part] {
 			continue
 		}
-		there[i] = "" // some other name the file system takes for this one
+		// Some other name the file system takes for this one. A name that
+		// folds to it is not always that: a directory on Windows can tell
+		// letter case apart.
+		there[i] = ""
+		st, _ := os.Lstat(filepath.Join(dir, part))
 		for name := range names {
-			if core.FoldPath(name) == core.FoldPath(part) {
+			if core.FoldPath(name) != core.FoldPath(part) {
+				continue
+			}
+			if other, err := os.Lstat(filepath.Join(dir, name)); err == nil && st != nil && os.SameFile(st, other) {
 				there[i] = name
 			}
 		}

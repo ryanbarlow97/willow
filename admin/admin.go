@@ -8,17 +8,21 @@ package admin
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"golang.org/x/term"
@@ -327,9 +331,14 @@ func run(prog, cmd string, args []string) error {
 		mux.Handle("/docs/", site.Handler())
 		mux.Handle("GET /docs", http.RedirectHandler("/docs/", http.StatusMovedPermanently))
 		mux.Handle("GET /{$}", http.RedirectHandler("/docs/", http.StatusFound))
-		srv := &http.Server{Addr: *addr, Handler: logRequests(mux), ReadHeaderTimeout: 10 * time.Second}
+		ln, err := net.Listen("tcp", *addr)
+		if err != nil {
+			return err
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
 		log.Printf("Willow serving %s on %s", *data, *addr)
-		return srv.ListenAndServe()
+		return Serve(ctx, ln, logRequests(mux))
 	case "user add":
 		if *username == "" || *name == "" || *email == "" {
 			return errors.New("usage: " + prog + " user add --username U --name \"Full Name\" --email E")
@@ -541,6 +550,43 @@ func run(prog, cmd string, args []string) error {
 		fmt.Printf("Backed up %s at r%d to %s (%d objects; the secret key is not in it)\n", *data, rev, *out, n)
 		fmt.Printf("Check it with '%s verify --data %s'.\n", prog, *out)
 	}
+	return nil
+}
+
+// How long the server waits on a connection. A request's headers must
+// arrive promptly, and a whole request or response within the time wlw
+// itself allows a transfer, so a client that stalls cannot hold a connection
+// open for ever.
+const (
+	headerTimeout   = 10 * time.Second
+	transferTimeout = 5 * time.Minute
+	idleTimeout     = 2 * time.Minute
+	shutdownGrace   = 30 * time.Second
+)
+
+// Serve serves h on ln until ctx is done (willow serve: until it is
+// interrupted or told to terminate). It then stops accepting connections and
+// lets the requests in progress finish, for up to half a minute, before it
+// returns: a commit under way when the service is restarted is completed and
+// answered, not cut off with the client left guessing whether it happened.
+func Serve(ctx context.Context, ln net.Listener, h http.Handler) error {
+	srv := &http.Server{Handler: h, ReadHeaderTimeout: headerTimeout, ReadTimeout: transferTimeout,
+		WriteTimeout: 2 * transferTimeout, IdleTimeout: idleTimeout}
+	failed := make(chan error, 1)
+	go func() { failed <- srv.Serve(ln) }()
+	select {
+	case err := <-failed:
+		return err
+	case <-ctx.Done():
+	}
+	log.Printf("Stopping: finishing the requests in progress")
+	grace, cancel := context.WithTimeout(context.Background(), shutdownGrace)
+	defer cancel()
+	if err := srv.Shutdown(grace); err != nil {
+		srv.Close()
+		return fmt.Errorf("stopped with requests still in progress: %w", err)
+	}
+	<-failed // Serve has returned, and closed the listener
 	return nil
 }
 

@@ -121,11 +121,17 @@ func (s *Store) PutBlob(u *User, hash string, data []byte) error {
 	if err := s.Blobs.PutVerified(hash, data); err != nil {
 		return err
 	}
-	if _, err := s.db.Exec("INSERT OR IGNORE INTO blobs(hash, size, created_at) VALUES (?,?,?)", hash, len(data), core.Now()); err != nil {
+	// Recorded in a write transaction like every other write, which waits
+	// its turn in this process. Written straight to the pool, each upload
+	// would hold a connection while it waited for the database's write
+	// lock, and a commit's worth of uploads would leave none for anyone.
+	return s.tx(func(t *sql.Tx) error {
+		if _, err := t.Exec("INSERT OR IGNORE INTO blobs(hash, size, created_at) VALUES (?,?,?)", hash, len(data), core.Now()); err != nil {
+			return err
+		}
+		_, err := t.Exec("INSERT OR IGNORE INTO blob_uploads(hash, user_id) VALUES (?,?)", hash, u.ID)
 		return err
-	}
-	_, err := s.db.Exec("INSERT OR IGNORE INTO blob_uploads(hash, user_id) VALUES (?,?)", hash, u.ID)
-	return err
+	})
 }
 
 // PutContent stores content on behalf of u and returns its hash.
@@ -140,7 +146,7 @@ func (s *Store) PutContent(u *User, data []byte) (string, error) {
 func (s *Store) MissingBlobs(u *User, hashes []string) []string {
 	out := []string{}
 	for _, h := range hashes {
-		if !s.Blobs.Has(h) || !s.canAttach(u, h) {
+		if !s.Blobs.Has(h) || !s.canAttach(s.db, u, h) {
 			out = append(out, h)
 		}
 	}
@@ -225,11 +231,10 @@ func isDirAt(q querier, path string, rev int64) (bool, error) {
 func tree(q querier, prefix string, rev int64, limit int) ([]Entry, error) {
 	var where string
 	var args []any
-	if strings.HasSuffix(prefix, "/") { // strictly-below form used by isDirAt
-		esc := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(prefix)
-		where, args = `path LIKE ? ESCAPE '\'`, []any{esc + "%"}
+	if dir, ok := strings.CutSuffix(prefix, "/"); ok { // strictly-below form used by isDirAt
+		where, args = "path >= ? AND path < ?", []any{prefix, dir + "0"}
 	} else {
-		where, args = likePrefix("path", prefix)
+		where, args = underPrefix("path", prefix)
 	}
 	q2 := `SELECT path, action, blob, size, exec, MAX(rev) FROM file_changes WHERE rev <= ? AND ` + where + ` GROUP BY path ORDER BY path`
 	rows, err := q.Query(q2, append([]any{rev}, args...)...)
@@ -409,7 +414,7 @@ func (s *Store) Log(prefix string, limit int, before int64, a *Access) ([]Change
 			}
 		}
 	}
-	frag, args := likePrefix("f.path", p)
+	frag, args := underPrefix("f.path", p)
 	q := `SELECT DISTINCT c.rev, c.id, c.parent_id, c.author, c.message, c.created_at, c.v FROM changesets c
 		JOIN file_changes f ON f.rev = c.rev WHERE ` + frag
 	if before > 0 {
@@ -678,7 +683,7 @@ func (s *Store) Commit(u *User, req CommitRequest) (*CommitResult, error) {
 		attrs, _ := s.attributesAt(t, headRev)
 		seen := map[string]bool{}
 		var fcs []FileChange
-		var adds []string
+		names := &newNames{q: t, rev: headRev, leaving: leaving}
 		var moved [][2]string
 		for _, ch := range req.Changes {
 			p, err := core.MustFilePath(ch.Path)
@@ -707,15 +712,9 @@ func (s *Store) Commit(u *User, req CommitRequest) (*CommitResult, error) {
 				if exists {
 					return core.OutOfDate("cannot add %s: it already exists on the server; run 'wlw update' first", p)
 				}
-				if err := checkNewPath(t, p, headRev, leaving); err != nil {
+				if err := names.add(p); err != nil {
 					return err
 				}
-				for _, other := range adds {
-					if err := addsCollide(p, other); err != nil {
-						return err
-					}
-				}
-				adds = append(adds, p)
 				fc.Action = "A"
 				if ch.Op == "move" {
 					from, err := core.MustFilePath(ch.From)
@@ -774,7 +773,7 @@ func (s *Store) Commit(u *User, req CommitRequest) (*CommitResult, error) {
 					return core.BadRequest("invalid content id for %s", p)
 				}
 				size, ok := blobSize(t, ch.Blob)
-				if !ok || !s.Blobs.Has(ch.Blob) || !s.canAttach(u, ch.Blob) {
+				if !ok || !s.Blobs.Has(ch.Blob) || !s.canAttach(t, u, ch.Blob) {
 					return core.BadRequest("content for %s has not been uploaded", p)
 				}
 				if fc.Action == "M" && sameContent && cur.Exec == fc.Exec {
@@ -818,8 +817,8 @@ func (s *Store) Commit(u *User, req CommitRequest) (*CommitResult, error) {
 			return err
 		}
 		for _, fc := range fcs {
-			if _, err := t.Exec(`INSERT INTO file_changes(rev, path, action, blob, size, exec, from_path, from_rev) VALUES (?,?,?,?,?,?,?,?)`,
-				cs.Rev, fc.Path, fc.Action, fc.Blob, fc.Size, fc.Exec, fc.From, fc.FromRev); err != nil {
+			if _, err := t.Exec(`INSERT INTO file_changes(rev, path, action, blob, size, exec, from_path, from_rev, fold) VALUES (?,?,?,?,?,?,?,?,?)`,
+				cs.Rev, fc.Path, fc.Action, fc.Blob, fc.Size, fc.Exec, fc.From, fc.FromRev, pathFold(fc.Path)); err != nil {
 				return err
 			}
 		}
@@ -1131,80 +1130,164 @@ func (s *Store) derivedGet(kind, key string) ([]byte, bool) {
 
 func (s *Store) derivedPut(kind, key string, v []byte) {
 	// Derived data is a cache; failures to store it are not errors.
-	s.db.Exec("INSERT OR REPLACE INTO derived(kind, key, value) VALUES (?,?,?)", kind, key, v)
+	s.tx(func(t *sql.Tx) error {
+		_, err := t.Exec("INSERT OR REPLACE INTO derived(kind, key, value) VALUES (?,?,?)", kind, key, v)
+		return err
+	})
 }
 
-// checkNewPath keeps the repository namespace portable: a new file may not
+// newNames keeps the repository namespace portable. A new file may not
 // collide, ignoring letter case and Unicode normalisation, with an existing
 // file or directory (Windows and macOS file systems would map both to one
-// file), may not sit below an existing file, and may not replace an existing
-// directory. Paths in leaving are being deleted or renamed by the same
-// commit, so they are no obstacle.
+// file) or with another file of the same commit, may not sit below a file,
+// and may not replace a directory. Paths in leaving are being deleted or
+// renamed by the same commit, so they are no obstacle.
+//
+// One value checks all the names of a commit, in the order they are added,
+// and remembers what it learnt of each directory: a commit that adds a
+// thousand files to a directory looks at that directory once.
+type newNames struct {
+	q       querier
+	rev     int64
+	leaving map[string]bool
+	clash   map[string]string // a name or directory of a new path -> the existing name it collides with, "" for none
+	added   map[string]string // the folded form of every added path and of each directory above it -> the first path added there
+	files   map[string]bool   // the folded forms that are added paths themselves
+}
+
 func checkNewPath(q querier, p string, rev int64, leaving map[string]bool) error {
+	return (&newNames{q: q, rev: rev, leaving: leaving}).add(p)
+}
+
+// add checks p against the repository and against the paths added before it.
+func (n *newNames) add(p string) error {
 	if !core.IsNFC(p) {
 		return core.BadRequest("cannot add %s: new names must be in Unicode normalisation form C (wlw add converts them)", p)
 	}
-	if dir, err := isDirAt(q, p, rev); err != nil {
+	if dir, err := isDirAt(n.q, p, n.rev); err != nil {
 		return err
 	} else if dir {
 		return core.BadRequest("%s is a directory", p)
 	}
+	if n.clash == nil {
+		n.clash, n.added, n.files = map[string]string{}, map[string]string{}, map[string]bool{}
+	}
 	segs := strings.Split(p, "/")
+	folds := make([]string, len(segs))
 	for i := 1; i <= len(segs); i++ {
 		prefix := strings.Join(segs[:i], "/")
-		if i < len(segs) && !leaving[prefix] {
-			if e, err := fileAt(q, prefix, rev); err != nil {
+		last := i == len(segs)
+		if !last && !n.leaving[prefix] {
+			if e, err := fileAt(n.q, prefix, n.rev); err != nil {
 				return err
 			} else if e != nil {
 				return core.BadRequest("cannot add %s: %s is a file", p, prefix)
 			}
 		}
-		// any existing path equal to, or below, this prefix ignoring case and
-		// normalisation but spelled differently is a collision
-		lp := pathFold(prefix)
-		esc := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(lp)
-		rows, err := q.Query(`SELECT DISTINCT path FROM file_changes WHERE rev <= ? AND (willow_fold(path) = ? OR willow_fold(path) LIKE ? ESCAPE '\')`,
-			rev, lp, esc+"/%")
-		if err != nil {
-			return err
-		}
-		var cands []string
-		for rows.Next() {
-			var c string
-			rows.Scan(&c)
-			cands = append(cands, c)
-		}
-		rows.Close()
-		for _, c := range cands {
-			cs := strings.Split(c, "/")
-			if len(cs) < i || strings.Join(cs[:i], "/") == prefix || leaving[c] {
-				continue
+		other, known := n.clash[prefix]
+		if !known {
+			var err error
+			if other, err = n.existing(prefix, i, !last); err != nil {
+				return err
 			}
-			if e, _ := fileAt(q, c, rev); e != nil {
-				return core.BadRequest("cannot add %s: it differs only in letter case or Unicode normalisation from existing %s", p, strings.Join(cs[:i], "/"))
+			n.clash[prefix] = other
+		}
+		if other != "" {
+			return core.BadRequest("cannot add %s: it differs only in letter case or Unicode normalisation from existing %s", p, other)
+		}
+		// against the paths this commit has added so far
+		f := pathFold(prefix)
+		folds[i-1] = f
+		first, taken := n.added[f]
+		switch {
+		case !taken:
+		case n.files[f] || last:
+			return core.BadRequest("cannot add both %s and %s: one would be inside the other or they differ only in letter case or Unicode normalisation", p, first)
+		default:
+			if theirs := strings.Split(first, "/")[i-1]; theirs != segs[i-1] {
+				return core.BadRequest("cannot add both %s and %s: %s and %s differ only in letter case or Unicode normalisation", p, first, segs[i-1], theirs)
 			}
 		}
 	}
+	for _, f := range folds {
+		if _, taken := n.added[f]; !taken {
+			n.added[f] = p
+		}
+	}
+	n.files[folds[len(folds)-1]] = true
 	return nil
 }
 
-// addsCollide rejects two additions in one commit that could not coexist on a
-// checkout: one below the other, or equal ignoring letter case and Unicode
-// normalisation at any level.
-func addsCollide(a, b string) error {
-	la, lb := pathFold(a), pathFold(b)
-	if core.UnderPrefix(la, lb) || core.UnderPrefix(lb, la) {
-		return core.BadRequest("cannot add both %s and %s: one would be inside the other or they differ only in letter case or Unicode normalisation", a, b)
+// existing returns a name in the repository that the first depth segments
+// of a new path, prefix, collide with: one equal to prefix ignoring letter
+// case and normalisation but spelled differently. It returns "" if there is
+// none.
+func (n *newNames) existing(prefix string, depth int, isDir bool) (string, error) {
+	if isDir {
+		// A directory that holds a file under this very spelling has no
+		// other: every name in it passed this check when it was added.
+		// This is the common case, and it spares reading what a large
+		// directory holds.
+		live, err := n.holdsFile(prefix)
+		if err != nil || live {
+			return "", err
+		}
 	}
-	sa, sb := strings.Split(a, "/"), strings.Split(b, "/")
-	for i := 0; i < len(sa) && i < len(sb); i++ {
-		if sa[i] == sb[i] {
+	f := pathFold(prefix)
+	rows, err := n.q.Query(`SELECT DISTINCT path FROM file_changes WHERE rev <= ? AND fold = ?
+		UNION SELECT DISTINCT path FROM file_changes WHERE rev <= ? AND fold >= ? AND fold < ?`,
+		n.rev, f, n.rev, f+"/", f+"0")
+	if err != nil {
+		return "", err
+	}
+	var cands []string
+	for rows.Next() {
+		var c string
+		if err := rows.Scan(&c); err != nil {
+			rows.Close()
+			return "", err
+		}
+		cands = append(cands, c)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return "", err
+	}
+	for _, c := range cands {
+		cs := strings.Split(c, "/")
+		if len(cs) < depth || n.leaving[c] {
 			continue
 		}
-		if pathFold(sa[i]) == pathFold(sb[i]) {
-			return core.BadRequest("cannot add both %s and %s: %s and %s differ only in letter case or Unicode normalisation", a, b, sa[i], sb[i])
+		spelled := strings.Join(cs[:depth], "/")
+		if spelled == prefix {
+			continue
 		}
-		break
+		if e, err := fileAt(n.q, c, n.rev); err != nil {
+			return "", err
+		} else if e != nil {
+			return spelled, nil
+		}
 	}
-	return nil
+	return "", nil
+}
+
+// holdsFile reports whether a file that is not leaving exists below dir.
+func (n *newNames) holdsFile(dir string) (bool, error) {
+	rows, err := n.q.Query(`SELECT path, action, MAX(rev) FROM file_changes WHERE rev <= ? AND path >= ? AND path < ? GROUP BY path ORDER BY path`,
+		n.rev, dir+"/", dir+"0")
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var p, action string
+		var rev int64
+		if err := rows.Scan(&p, &action, &rev); err != nil {
+			return false, err
+		}
+		if action != "D" && !n.leaving[p] {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
 }

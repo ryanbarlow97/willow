@@ -2,7 +2,11 @@ package admin
 
 import (
 	"bufio"
+	"context"
 	"errors"
+	"io"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -236,5 +240,61 @@ func TestBackupOfARunningRepository(t *testing.T) {
 	}
 	if data, _, err := b.ReadFile("S/pb.sas", 0); err != nil || string(data) != "data adae; run;\n" {
 		t.Fatalf("the backup's newest file: %q, %v", data, err)
+	}
+}
+
+// TestServeFinishesRequestsInProgress: when the server is told to stop, a
+// request already being handled is completed and answered before Serve
+// returns, and no new connection is accepted.
+func TestServeFinishesRequestsInProgress(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	started, finish := make(chan struct{}), make(chan struct{})
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-finish
+		io.WriteString(w, "committed")
+	})
+	ctx, stop := context.WithCancel(context.Background())
+	served := make(chan error, 1)
+	go func() { served <- Serve(ctx, ln, h) }()
+
+	answer := make(chan string, 1)
+	go func() {
+		resp, err := http.Get("http://" + ln.Addr().String() + "/")
+		if err != nil {
+			answer <- err.Error()
+			return
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		answer <- string(b)
+	}()
+	<-started
+	stop()
+	// It stops listening, however long that takes to show from here.
+	for deadline := time.Now().Add(10 * time.Second); ; {
+		c, err := net.DialTimeout("tcp", ln.Addr().String(), time.Second)
+		if err != nil {
+			break
+		}
+		c.Close()
+		if time.Now().After(deadline) {
+			t.Fatal("a stopping server still accepts connections")
+		}
+	}
+	select {
+	case err := <-served:
+		t.Fatalf("Serve returned with a request in progress: %v", err)
+	default:
+	}
+	close(finish)
+	if got := <-answer; got != "committed" {
+		t.Fatalf("the request in progress was answered %q", got)
+	}
+	if err := <-served; err != nil {
+		t.Fatal(err)
 	}
 }

@@ -103,7 +103,7 @@ func (s *Store) RecordOutput(u *User, req RecordOutputRequest) (*Output, error) 
 			return nil, core.BadRequest("each input needs a name and a sha256 hash")
 		}
 	}
-	if req.LogBlob != "" && (!s.Blobs.Has(req.LogBlob) || !s.canAttach(u, req.LogBlob)) {
+	if req.LogBlob != "" && (!s.Blobs.Has(req.LogBlob) || !s.canAttach(s.db, u, req.LogBlob)) {
 		return nil, core.BadRequest("log has not been uploaded")
 	}
 	var id int64
@@ -235,7 +235,7 @@ func (s *Store) Outputs(prefix string) ([]Output, error) {
 	if err != nil {
 		return nil, err
 	}
-	frag, args := likePrefix("path", p)
+	frag, args := underPrefix("path", p)
 	return s.queryOutputs(outputSelect+" WHERE o.id IN (SELECT MAX(id) FROM outputs WHERE "+frag+" GROUP BY path) ORDER BY o.path", args...)
 }
 
@@ -254,7 +254,7 @@ func (s *Store) OutputsOfProgram(path string) ([]Output, error) {
 }
 
 func (s *Store) queryOutputs(q string, args ...any) ([]Output, error) {
-	out, err := s.queryOutputsRaw(q, args...)
+	out, err := queryOutputsRaw(s.db, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -266,8 +266,8 @@ func (s *Store) queryOutputs(q string, args ...any) ([]Output, error) {
 }
 
 // queryOutputsRaw reads output records without deriving their status.
-func (s *Store) queryOutputsRaw(q string, args ...any) ([]Output, error) {
-	rows, err := s.db.Query(q, args...)
+func queryOutputsRaw(db querier, q string, args ...any) ([]Output, error) {
+	rows, err := db.Query(q, args...)
 	if err != nil {
 		return nil, err
 	}

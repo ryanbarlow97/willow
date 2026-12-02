@@ -149,9 +149,11 @@ CREATE TABLE IF NOT EXISTS file_changes (
 	exec INTEGER NOT NULL DEFAULT 0,
 	from_path TEXT NOT NULL DEFAULT '',
 	from_rev INTEGER NOT NULL DEFAULT 0,
+	fold TEXT NOT NULL DEFAULT '', -- pathFold(path), kept to be indexed
 	PRIMARY KEY (rev, path)
 );
 CREATE INDEX IF NOT EXISTS file_changes_path ON file_changes(path, rev);
+CREATE INDEX IF NOT EXISTS file_changes_fold ON file_changes(fold, path);
 CREATE TABLE IF NOT EXISTS locks (
 	path TEXT PRIMARY KEY,
 	user_id INTEGER NOT NULL REFERENCES users(id),
@@ -374,6 +376,11 @@ func initSchema(db *sql.DB) error {
 	if _, err := t.Exec("INSERT OR IGNORE INTO meta(key, value) VALUES ('two_factor', '1'), ('security_keys', '1'), ('external_accounts', '1')"); err != nil {
 		return err
 	}
+	// Revisions made before the folded name was kept, or by an earlier
+	// Willow run on this repository since, have none yet.
+	if _, err := t.Exec("UPDATE file_changes SET fold = willow_fold(path) WHERE fold = ''"); err != nil {
+		return err
+	}
 	return t.Commit()
 }
 
@@ -397,6 +404,7 @@ func migrate(db *sql.DB, program string) error {
 		{"file_changes", "exec", "INTEGER NOT NULL DEFAULT 0"},
 		{"file_changes", "from_path", "TEXT NOT NULL DEFAULT ''"},
 		{"file_changes", "from_rev", "INTEGER NOT NULL DEFAULT 0"},
+		{"file_changes", "fold", "TEXT NOT NULL DEFAULT ''"},
 	} {
 		cols := map[string]bool{}
 		rows, err := db.Query("SELECT name FROM pragma_table_info(?)", c.table)
@@ -541,6 +549,27 @@ func (s *Store) txUndo(fn func(*sql.Tx) error, undo func()) error {
 		undo()
 	}
 	return err
+}
+
+// snapshot runs fn in a read transaction of its own connection: fn sees the
+// repository as it was at its first query, whatever is committed meanwhile,
+// and holds up no writer. Verification reads through it; it re-hashes every
+// object, which takes long enough that nobody should have to wait for it.
+func (s *Store) snapshot(fn func(*sql.Tx) error) error {
+	// The pool's connections begin every transaction as a write (see Open),
+	// so a reader that must not take the write lock connects apart from it.
+	db, err := sql.Open("sqlite", "file:"+dsnPath(filepath.Join(s.dir, "willow.db"))+
+		"?mode=ro&_pragma=busy_timeout(10000)")
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	t, err := db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return err
+	}
+	defer t.Rollback()
+	return fn(t)
 }
 
 // querier is satisfied by *sql.DB and *sql.Tx.
@@ -1250,11 +1279,14 @@ func (s *Store) Areas() ([]Area, error) {
 	return out, rows.Err()
 }
 
-// likePrefix returns a SQL fragment and args matching paths at or under prefix.
-func likePrefix(col, prefix string) (string, []any) {
+// underPrefix returns a SQL fragment and args matching paths at or under
+// prefix. It compares bytes: a path is under "S/adam" if it sorts from
+// "S/adam/" up to, not including, "S/adam0" ('0' is the byte after '/').
+// LIKE would not do: it ignores the case of ASCII letters, so it would list
+// the files of a directory "Dir" under "dir", and it cannot use the index.
+func underPrefix(col, prefix string) (string, []any) {
 	if prefix == "" {
 		return "1=1", nil
 	}
-	esc := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(prefix)
-	return "(" + col + " = ? OR " + col + ` LIKE ? ESCAPE '\')`, []any{prefix, esc + "/%"}
+	return "(" + col + " = ? OR (" + col + " >= ? AND " + col + " < ?))", []any{prefix, prefix + "/", prefix + "0"}
 }

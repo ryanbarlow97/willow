@@ -66,7 +66,7 @@ func (s *Store) Audit(q AuditQuery) ([]AuditEvent, error) {
 	where := []string{"1=1"}
 	var args []any
 	if q.Target != "" {
-		frag, a := likePrefix("target", strings.Trim(q.Target, "/"))
+		frag, a := underPrefix("target", strings.Trim(q.Target, "/"))
 		where = append(where, frag)
 		args = append(args, a...)
 	}

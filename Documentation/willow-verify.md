@@ -14,7 +14,8 @@ willow verify --data <dir> [--anchor <file>]...
 
 ## DESCRIPTION
 
-Re-checks, in one consistent snapshot of the database (writers wait while it runs):
+Re-checks, in one consistent snapshot of the database (the server keeps working while it runs;
+what is committed meanwhile is not in the snapshot):
 
 - the changeset chain: revision numbering, each revision's parent, and each changeset id
   recomputed from its content;

@@ -1068,7 +1068,7 @@ func (s *Store) Reviews(f ReviewFilter) ([]Review, error) {
 	if err != nil {
 		return nil, err
 	}
-	frag, args := likePrefix("r.path", p)
+	frag, args := underPrefix("r.path", p)
 	q := reviewSelect + " WHERE " + frag
 	if f.State != "" {
 		q += " AND r.state = ?"
@@ -1188,7 +1188,7 @@ func (s *Store) Tracker(prefix string) ([]TrackerRow, error) {
 	if err != nil {
 		return nil, err
 	}
-	frag, args := likePrefix("p.path", p)
+	frag, args := underPrefix("p.path", p)
 	rows, err := s.db.Query(`SELECT p.path, p.role, p.state, p.state_rev, p.validated_rev, p.qc_path, p.updated_at,
 		COALESCE((SELECT MAX(f.rev) FROM file_changes f WHERE f.path = p.path), 0),
 		COALESCE((SELECT c.author FROM file_changes f JOIN changesets c ON c.rev = f.rev WHERE f.path = p.path ORDER BY f.rev DESC LIMIT 1), ''),

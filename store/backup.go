@@ -51,11 +51,13 @@ func (s *Store) Backup(dir string) (rev int64, objects int, err error) {
 		return 0, 0, err
 	}
 	for _, h := range hashes {
-		data, err := s.Blobs.Get(h)
+		obj, _, err := s.Blobs.Open(h)
 		if err != nil {
 			return 0, 0, fmt.Errorf("the backup is incomplete: %w", err)
 		}
-		if _, err := dst.Put(data); err != nil {
+		_, err = dst.PutFrom(h, obj)
+		obj.Close()
+		if err != nil {
 			return 0, 0, err
 		}
 	}

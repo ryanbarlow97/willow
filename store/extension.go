@@ -226,7 +226,18 @@ func (s *Store) mark(t *sql.Tx) error {
 	if _, err := t.Exec("INSERT OR IGNORE INTO meta(key, value) VALUES ('extension', ?)", s.ext.Name); err != nil {
 		return err
 	}
+	// Tables it has had stay recorded: an earlier version of the server,
+	// run on the repository again, does not know the ones made since.
+	var kept string
+	if err := t.QueryRow("SELECT value FROM meta WHERE key = 'extension_tables'").Scan(&kept); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
 	tables := append([]string(nil), s.ext.Tables...)
+	for _, n := range strings.Split(kept, ",") {
+		if n != "" && !s.ext.owns(n) {
+			tables = append(tables, n)
+		}
+	}
 	sort.Strings(tables)
 	_, err := t.Exec("INSERT OR REPLACE INTO meta(key, value) VALUES ('extension_tables', ?)", strings.Join(tables, ","))
 	return err
@@ -283,8 +294,18 @@ func (s *Store) accountChanged(t *sql.Tx, by, u *User, what AccountChange) error
 // Update runs fn in a write transaction, one at a time with every other
 // write to the repository: fn's statements, the audit events it appends and
 // what it asks of Willow through t all commit together, or not at all.
+//
+// It is refused in a repository that is no longer this store's to use
+// (admit): what an extension writes while it opens, before the repository is
+// marked as its own, must not land in one that another server has taken
+// meanwhile.
 func (s *Store) Update(fn func(t *Tx) error) error {
-	return s.tx(func(t *sql.Tx) error { return fn(&Tx{t: t, s: s}) })
+	return s.tx(func(t *sql.Tx) error {
+		if err := s.admit(t); err != nil {
+			return err
+		}
+		return fn(&Tx{t: t, s: s})
+	})
 }
 
 // Reader reads the repository's database on a read-only connection, outside
@@ -318,6 +339,10 @@ func (s *Store) Scrub(fn func(t *Tx) error) error {
 	}
 	t, err := conn.BeginTx(ctx, nil)
 	if err != nil {
+		return err
+	}
+	if err := s.admit(t); err != nil {
+		t.Rollback()
 		return err
 	}
 	if err := fn(&Tx{t: t, s: s}); err != nil {

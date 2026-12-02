@@ -3,11 +3,16 @@ package store
 import (
 	"database/sql"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/ryanbarlow97/willow/blob"
+	"github.com/ryanbarlow97/willow/core"
 )
 
 // notes is an extension as a server built on Willow has one: a table of its
@@ -645,8 +650,21 @@ func TestOpenToVerify(t *testing.T) {
 	if _, _, err := s.Backup(filepath.Join(t.TempDir(), "copy")); !errors.Is(err, errReadOnly) {
 		t.Fatalf("Backup: %v", err)
 	}
-	if _, err := s.Authenticate("alice", "not the password", "192.0.2.1"); err == nil {
-		t.Fatal("a failed sign-in was counted in a repository open only to be read")
+	alice, err := s.UserByName("alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PutBlobFrom(alice, core.HashBytes([]byte("x")), unread{t}); !errors.Is(err, errReadOnly) {
+		t.Fatalf("an upload: %v", err)
+	}
+	if _, err := s.Blobs.Put([]byte("an object")); !errors.Is(err, blob.ErrReadOnly) {
+		t.Fatalf("an object stored: %v", err)
+	}
+	if err := s.Blobs.PutVerified(core.HashBytes([]byte("an object")), []byte("an object")); !errors.Is(err, blob.ErrReadOnly) {
+		t.Fatalf("an object stored: %v", err)
+	}
+	if s.Blobs.Has(core.HashBytes([]byte("an object"))) {
+		t.Fatal("the object is there")
 	}
 	s.Close()
 	if after, _ := os.ReadFile(filepath.Join(dir, "willow.db")); string(after) != string(before) {
@@ -730,28 +748,142 @@ func TestExtensionTablesStayRequired(t *testing.T) {
 		t.Fatalf("a later version with one more table: %v", err)
 	}
 	s.Close()
+	// The earlier version, run on the repository again, does not make it
+	// forget the table made since.
+	if s, err = OpenExisting(dir, WithExtension(n.extension())); err != nil {
+		t.Fatalf("the earlier version again: %v", err)
+	}
+	s.Close()
 	for _, lost := range []string{"more_notes", "notes"} {
-		db := rawDB(t, dir)
-		if _, err := db.Exec("DROP TABLE " + lost); err != nil {
-			t.Fatal(err)
-		}
-		db.Close()
 		for name, open := range map[string]func(string, ...Option) (*Store, error){"Open": Open, "OpenExisting": OpenExisting} {
-			s, err := open(dir, WithExtension(later))
-			if err == nil {
+			for version, e := range map[string]*Extension{"the later version": later, "the earlier version": n.extension()} {
+				// Each in a copy of the repository that has lost this
+				// table alone.
+				copyDir := filepath.Join(t.TempDir(), "copy")
+				if s, err = OpenExisting(dir, WithExtension(later)); err != nil {
+					t.Fatal(err)
+				}
+				_, _, err := s.Backup(copyDir)
 				s.Close()
-				t.Fatalf("%s opened a repository without its table %s", name, lost)
-			}
-			if !strings.Contains(err.Error(), "incomplete Willow repository (missing tables: ") || !strings.Contains(err.Error(), lost) {
-				t.Fatalf("%s without %s: %v", name, lost, err)
+				if err != nil {
+					t.Fatal(err)
+				}
+				db := rawDB(t, copyDir)
+				if _, err := db.Exec("DROP TABLE " + lost); err != nil {
+					t.Fatal(err)
+				}
+				db.Close()
+				s, err := open(copyDir, WithExtension(e))
+				if err == nil {
+					s.Close()
+					t.Fatalf("%s, %s, opened a repository without its table %s", name, version, lost)
+				}
+				if !strings.Contains(err.Error(), "incomplete Willow repository (missing tables: "+lost+")") {
+					t.Fatalf("%s, %s, without %s: %v", name, version, lost, err)
+				}
+				var made int
+				db = rawDB(t, copyDir)
+				db.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE name = ?", lost).Scan(&made)
+				db.Close()
+				if made != 0 {
+					t.Fatalf("%s, %s: the lost table %s was made again", name, version, lost)
+				}
 			}
 		}
-		var made int
-		db = rawDB(t, dir)
-		db.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE name = ?", lost).Scan(&made)
-		db.Close()
-		if made != 0 {
-			t.Fatalf("the lost table %s was made again", lost)
+	}
+}
+
+// unread is an upload that must not be read.
+type unread struct{ t *testing.T }
+
+func (u unread) Read([]byte) (int, error) {
+	u.t.Fatal("the upload was read")
+	return 0, io.EOF
+}
+
+// TestExtensionWritesOnlyInItsRepository: what an extension writes while it
+// opens a repository, before the repository is marked as its own, is
+// refused once another server has taken the repository: the one that lost
+// leaves no row behind to lock the other out.
+func TestExtensionWritesOnlyInItsRepository(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	other := &Extension{Name: "other", Tables: []string{"others"}, Init: func(t *Tx) error {
+		_, err := t.Exec("CREATE TABLE IF NOT EXISTS others (n INTEGER)")
+		return err
+	}}
+	n := &notes{}
+	e := n.extension()
+	init := e.Init
+	e.Init = func(t *Tx) error {
+		if _, err := t.Exec("CREATE TABLE IF NOT EXISTS started (n INTEGER)"); err != nil {
+			return err
+		}
+		return init(t)
+	}
+	e.Tables = []string{"notes", "started"}
+	var wrote error
+	e.Open = func(s *Store) error {
+		// The other server opens the repository, and marks it, while this
+		// one is still starting.
+		o, err := OpenExisting(dir, WithExtension(other))
+		if err != nil {
+			t.Fatalf("the other server: %v", err)
+		}
+		o.Close()
+		wrote = s.Update(func(t *Tx) error {
+			_, err := t.Exec("INSERT INTO started VALUES (1)")
+			return err
+		})
+		if err := s.Scrub(func(t *Tx) error {
+			_, err := t.Exec("INSERT INTO started VALUES (2)")
+			return err
+		}); !errors.Is(err, ErrOtherServer) {
+			t.Fatalf("Scrub in a repository another server took: %v", err)
+		}
+		return wrote
+	}
+	if s, err := OpenExisting(dir, WithExtension(e)); !errors.Is(err, ErrOtherServer) || !errors.Is(wrote, ErrOtherServer) {
+		if s != nil {
+			s.Close()
+		}
+		t.Fatalf("the server that lost: %v (its write: %v)", err, wrote)
+	}
+	if s, err = OpenExisting(dir, WithExtension(other)); err != nil {
+		t.Fatalf("the server that took the repository, opening it again: %v", err)
+	}
+	s.Close()
+}
+
+// TestUnreadableRepositoryIsNotCalledSomethingElse: a database that cannot
+// be read is reported as that, not as a file that is no repository.
+func TestUnreadableRepositoryIsNotCalledSomethingElse(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Getuid() == 0 {
+		t.Skip("needs a file its owner cannot read")
+	}
+	dir := t.TempDir()
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	p := filepath.Join(dir, "willow.db")
+	if err := os.Chmod(p, 0); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(p, 0o600)
+	for name, open := range map[string]func(string, ...Option) (*Store, error){"OpenExisting": OpenExisting, "OpenToVerify": OpenToVerify} {
+		s, err := open(dir)
+		if err == nil {
+			s.Close()
+			t.Fatalf("%s opened a database it cannot read", name)
+		}
+		if strings.Contains(err.Error(), "is not a Willow repository") || !strings.Contains(err.Error(), "read "+p) {
+			t.Fatalf("%s: %v", name, err)
 		}
 	}
 }
@@ -868,5 +1000,31 @@ func TestBackupDoesNotReplaceABackup(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "willow.db.part")); err == nil {
 		t.Fatal("the refused backup left its part behind")
+	}
+}
+
+// TestAccountChangedSeesTheNewAddress: the extension is told of the user as
+// they are after the change, and the audit event keeps the old address.
+func TestAccountChangedSeesTheNewAddress(t *testing.T) {
+	n := &notes{}
+	e := n.extension()
+	var told string
+	e.AccountChanged = func(t *Tx, by, u *User, what AccountChange) error {
+		if what == EmailSet {
+			told = u.Email
+		}
+		return nil
+	}
+	f := setupWith(t, e)
+	if err := f.s.SetEmail(f.admin, "alice", "alice.new@example.org"); err != nil {
+		t.Fatal(err)
+	}
+	if told != "alice.new@example.org" {
+		t.Fatalf("the extension was told of %q", told)
+	}
+	var detail string
+	if err := f.s.db.QueryRow("SELECT detail FROM audit WHERE action = 'user.email' AND target = 'alice'").Scan(&detail); err != nil ||
+		!strings.Contains(detail, `"from":"alice@example.org"`) || !strings.Contains(detail, `"to":"alice.new@example.org"`) {
+		t.Fatalf("audit: %v %s", err, detail)
 	}
 }

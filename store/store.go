@@ -24,7 +24,7 @@ import (
 	"time"
 
 	"golang.org/x/crypto/scrypt"
-	_ "modernc.org/sqlite"
+	"modernc.org/sqlite"
 
 	"github.com/ryanbarlow97/willow/blob"
 	"github.com/ryanbarlow97/willow/core"
@@ -276,9 +276,6 @@ func Open(dir string, opts ...Option) (*Store, error) {
 	pragmas := "?_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_pragma=busy_timeout(10000)&_pragma=synchronous(FULL)&_txlock=immediate"
 	if o.readOnly {
 		pragmas = "?mode=ro&_pragma=busy_timeout(10000)"
-		if st, err := os.Stat(filepath.Join(dir, "objects")); err != nil || !st.IsDir() {
-			return nil, fmt.Errorf("%s is an incomplete Willow repository (no objects directory); restore it completely", dir)
-		}
 	} else if err := os.MkdirAll(dir, 0o700); err != nil {
 		// A new repository's directory is its owner's alone, like what goes in it.
 		return nil, err
@@ -316,9 +313,9 @@ func Open(dir string, opts ...Option) (*Store, error) {
 	s.names.persist = true
 	if s.readOnly {
 		// As it is: no upgrade, no mark, and whoever runs it.
-		if s.Blobs, err = blob.Open(filepath.Join(dir, "objects")); err != nil {
+		if s.Blobs, err = blob.OpenReadOnly(filepath.Join(dir, "objects")); err != nil {
 			s.Close()
-			return nil, err
+			return nil, fmt.Errorf("%s is an incomplete Willow repository (no objects directory); restore it completely", dir)
 		}
 		return s, nil
 	}
@@ -539,6 +536,11 @@ func OpenExisting(dir string, opts ...Option) (*Store, error) {
 			missing = append(missing, t)
 		}
 	}
+	var notDB *sqlite.Error
+	if err != nil && !(errors.As(err, &notDB) && notDB.Code() == sqliteNotADB) {
+		// It could not be read, which says nothing of what it is.
+		return nil, fmt.Errorf("read %s: %w", p, err)
+	}
 	if err != nil || len(have) == 0 {
 		return nil, fmt.Errorf("%s is not a Willow repository", dir)
 	}
@@ -550,13 +552,18 @@ func OpenExisting(dir string, opts ...Option) (*Store, error) {
 
 // OpenToVerify opens a repository that must already exist only to read it,
 // whichever server runs it: for Verify by someone who has Willow and not
-// that server. Nothing is written to it, not the upgrade of a repository an
-// earlier release made and not a mark, and every change is refused. Verify
-// checks all that is Willow's, and reports as NotChecked what the server
-// keeps there of its own.
+// that server. Nothing is written to its database or its objects, not the
+// upgrade of a repository an earlier release made and not a mark, and every
+// change is refused. (Beside a database in WAL mode SQLite makes its -wal
+// and -shm files for any reader, and so for this one.) Verify checks all
+// that is Willow's, and reports as NotChecked what the server keeps there
+// of its own.
 func OpenToVerify(dir string, opts ...Option) (*Store, error) {
 	return OpenExisting(dir, append(opts[:len(opts):len(opts)], func(o *openOptions) { o.readOnly = true })...)
 }
+
+// sqliteNotADB is SQLite's result code for a file that is not a database.
+const sqliteNotADB = 26
 
 var errReadOnly = errors.New("store: the repository is open only to be read")
 

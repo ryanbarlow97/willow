@@ -52,10 +52,13 @@ func (s *Store) setEmail(actor *User, username, email, ph string) error {
 		if _, err := t.Exec("UPDATE users SET email = ?, email_key = ? WHERE id = ?", email, emailKey(email), u.ID); err != nil {
 			return uniqueEmail(err, email)
 		}
+		// The extension is told of the user as they now are.
+		from := u.Email
+		u.Email = email
 		if err := s.accountChanged(t, actor, u, EmailSet); err != nil {
 			return err
 		}
-		return appendAudit(t, actor, "user.email", username, map[string]any{"from": u.Email, "to": email})
+		return appendAudit(t, actor, "user.email", username, map[string]any{"from": from, "to": email})
 	})
 }
 

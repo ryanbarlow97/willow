@@ -807,3 +807,189 @@ func TestVisibleReviewsFiltersBeforeLimit(t *testing.T) { // Fable UI r3 W7
 		t.Fatalf("before=%d returned %+v", open.ID, got)
 	}
 }
+
+// TestVerifyHoldsTablesAgainstTheAuditChain: a review, a comment or a user
+// changed directly in the database, with no hashed record of its own, differs
+// from what the audit chain recorded when it was made, and verify says so.
+func TestVerifyHoldsTablesAgainstTheAuditChain(t *testing.T) {
+	f := setup(t)
+	const prod, other = "S/t_ae.sas", "S/t_dm.sas"
+	f.mustWrite(f.alice, prod, "proc report; run;\n")
+	f.mustWrite(f.alice, other, "proc freq; run;\n")
+	rejected, err := f.s.RequestQC(f.alice, prod, "bob", cred(f.alice), "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.s.Comment(f.bob, rejected.ID, 1, "the title is wrong"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.s.Comment(f.alice, rejected.ID, 0, "which one?"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.s.RejectQC(f.bob, rejected.ID, "title 14.3.1 does not match the SAP"); err != nil {
+		t.Fatal(err)
+	}
+	// One review of each other end: approved, withdrawn, and superseded by a commit.
+	approved, _ := f.s.RequestQC(f.alice, prod, "bob", cred(f.alice), "", "")
+	if _, err := f.approve(f.bob, approved.ID, "fine now"); err != nil {
+		t.Fatal(err)
+	}
+	withdrawn, _ := f.s.RequestQC(f.alice, other, "bob", cred(f.alice), "", "")
+	if _, err := f.s.WithdrawQC(f.alice, withdrawn.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.s.RequestQC(f.alice, other, "bob", cred(f.alice), "", ""); err != nil {
+		t.Fatal(err)
+	}
+	f.lock(f.alice, other)
+	f.mustWrite(f.alice, other, "proc freq; tables sex; run;\n")
+	// and one approved with nothing said
+	silent, _ := f.s.RequestQC(f.alice, other, "bob", cred(f.alice), "", "")
+	if _, err := f.approve(f.bob, silent.ID, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.s.SetUserRole(f.admin, "carol", RoleViewer); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.s.SetUserActive(f.admin, "vic", false); err != nil {
+		t.Fatal(err)
+	}
+	f.verifyClean()
+
+	problems := func() string {
+		t.Helper()
+		rep, err := f.s.Verify(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.Join(rep.Problems, "\n")
+	}
+	for _, c := range []struct{ tamper, want, undo string }{
+		{"UPDATE review_comments SET body = 'looks fine' WHERE body = 'the title is wrong'",
+			"is not the comment the audit trail recorded",
+			"UPDATE review_comments SET body = 'the title is wrong' WHERE body = 'looks fine'"},
+		{"UPDATE users SET role = 'admin' WHERE username = 'bob'",
+			"user bob has the role admin, but the audit trail last recorded programmer",
+			"UPDATE users SET role = 'programmer' WHERE username = 'bob'"},
+		{"UPDATE users SET role = 'programmer' WHERE username = 'carol'",
+			"user carol has the role programmer, but the audit trail last recorded viewer",
+			"UPDATE users SET role = 'viewer' WHERE username = 'carol'"},
+		{"UPDATE users SET active = 1 WHERE username = 'vic'",
+			"user vic is active=true",
+			"UPDATE users SET active = 0 WHERE username = 'vic'"},
+		{"UPDATE reviews SET state = 'withdrawn' WHERE state = 'changes_requested'",
+			"is withdrawn, but the audit trail last recorded it as changes_requested",
+			"UPDATE reviews SET state = 'changes_requested' WHERE id = 1"},
+		{"UPDATE reviews SET reviewer_id = (SELECT id FROM users WHERE username = 'carol') WHERE id = 1",
+			"review #1 is of S/t_ae.sas, requested by alice of carol",
+			"UPDATE reviews SET reviewer_id = (SELECT id FROM users WHERE username = 'bob') WHERE id = 1"},
+		{"UPDATE reviews SET requester_id = (SELECT id FROM users WHERE username = 'carol') WHERE id = 1",
+			"review #1 is of S/t_ae.sas, requested by carol of bob",
+			"UPDATE reviews SET requester_id = (SELECT id FROM users WHERE username = 'alice') WHERE id = 1"},
+		{"UPDATE reviews SET scope_hash = (SELECT scope_hash FROM reviews WHERE id = 3) WHERE id = 1",
+			"review #1 does not have the scope the audit trail recorded",
+			"UPDATE reviews SET scope_hash = (SELECT hash FROM (SELECT scope_hash AS hash FROM signatures WHERE review_id = 1 ORDER BY id LIMIT 1)) WHERE id = 1"},
+		{"UPDATE review_comments SET line = 7 WHERE body = 'the title is wrong'",
+			"comment 1 on review #1 is not the comment the audit trail recorded",
+			"UPDATE review_comments SET line = 1 WHERE body = 'the title is wrong'"},
+		{"UPDATE review_comments SET user_id = (SELECT id FROM users WHERE username = 'carol') WHERE body = 'which one?'",
+			"comment 2 on review #1 is not the comment the audit trail recorded",
+			"UPDATE review_comments SET user_id = (SELECT id FROM users WHERE username = 'alice') WHERE body = 'which one?'"},
+		{"INSERT INTO review_comments(id, review_id, user_id, body, created_at) SELECT 99, 5, id, 'approved without reading', '2026-01-01T00:00:00.000Z' FROM users WHERE username = 'bob'",
+			"comment 99 on review #5 is not recorded in the audit trail",
+			"DELETE FROM review_comments WHERE id = 99"},
+	} {
+		if _, err := f.s.db.Exec(c.tamper); err != nil {
+			t.Fatal(err)
+		}
+		if got := problems(); !strings.Contains(got, c.want) {
+			t.Errorf("after %q verify did not report %q; got:\n%s", c.tamper, c.want, got)
+		}
+		if _, err := f.s.db.Exec(c.undo); err != nil {
+			t.Fatal(err)
+		}
+		f.verifyClean()
+	}
+
+	// The conclusion of a review is a comment too.
+	f.s.db.Exec("UPDATE review_comments SET body = 'no findings' WHERE body = 'title 14.3.1 does not match the SAP'")
+	if got := problems(); !strings.Contains(got, "is not the comment the audit trail recorded") {
+		t.Errorf("verify did not report the edited findings; got:\n%s", got)
+	}
+	f.s.db.Exec("UPDATE review_comments SET body = 'title 14.3.1 does not match the SAP' WHERE body = 'no findings'")
+	f.verifyClean()
+
+	// Willow 0.1.0 recorded that a comment was made, not which or what it
+	// said. Such a comment is accounted for, and missed when it has gone.
+	if _, err := f.s.db.Exec("INSERT INTO review_comments(id, review_id, user_id, line, body, created_at) VALUES (50, ?, ?, 3, 'and the footnote', ?)",
+		silent.ID, f.bob.ID, core.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := appendAudit(f.s.db, f.bob, "review.comment", "review/5", map[string]any{"line": 3}); err != nil {
+		t.Fatal(err)
+	}
+	f.verifyClean()
+	// Nor did it record whether an approval said anything; the signature
+	// did. This one said nothing, so a comment beside it is one too many.
+	if err := appendAudit(f.s.db, f.bob, "review.approve", other, map[string]any{"review": silent.ID, "rev": 6}); err != nil {
+		t.Fatal(err)
+	}
+	f.verifyClean()
+	f.s.db.Exec("INSERT INTO review_comments(id, review_id, user_id, body, created_at) VALUES (51, ?, ?, 'approved without reading', ?)", silent.ID, f.bob.ID, core.Now())
+	if got := problems(); !strings.Contains(got, "comment 51 on review #5 is not recorded in the audit trail") {
+		t.Errorf("verify did not report a comment beside a silent approval; got:\n%s", got)
+	}
+	f.s.db.Exec("DELETE FROM review_comments WHERE id = 51")
+	f.verifyClean()
+	f.s.db.Exec("DELETE FROM review_comments WHERE id = 50")
+	if got := problems(); !strings.Contains(got, "audit trail records 1 comments on review #5 from before it named them, and the comment table holds 0") {
+		t.Errorf("verify did not miss a comment of an earlier Willow; got:\n%s", got)
+	}
+
+	// An approval that said something owes its comment.
+	if err := appendAudit(f.s.db, f.bob, "review.approve", prod, map[string]any{"review": approved.ID, "rev": 2}); err != nil {
+		t.Fatal(err)
+	}
+	if got := problems(); !strings.Contains(got, "audit trail records 1 comments on review #2 from before it named them, and the comment table holds 0") {
+		t.Errorf("verify did not miss the conclusion of an approval of an earlier Willow; got:\n%s", got)
+	}
+
+	// A rejected review removed with everything said in it.
+	f.s.db.Exec("DELETE FROM review_comments WHERE review_id = ?", rejected.ID)
+	f.s.db.Exec("DELETE FROM signatures WHERE review_id = ?", rejected.ID)
+	f.s.db.Exec("DELETE FROM reviews WHERE id = ?", rejected.ID)
+	got := problems()
+	for _, want := range []string{"audit trail records review #1 of S/t_ae.sas, which is missing", "which is missing from the comment table"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("verify did not report %q; got:\n%s", want, got)
+		}
+	}
+}
+
+// TestVerifyNoticesRevisionsCutOff: the changeset chain is consistent
+// without its newest revisions, so a repository rolled back to before a
+// change, with the program it invalidated marked validated again, passed.
+// The audit chain recorded every revision.
+func TestVerifyNoticesRevisionsCutOff(t *testing.T) {
+	f := setup(t)
+	const prod = "S/t_ae.sas"
+	f.mustWrite(f.alice, prod, "proc report; run;\n")
+	rv, _ := f.s.RequestQC(f.alice, prod, "bob", cred(f.alice), "", "")
+	if _, err := f.approve(f.bob, rv.ID, ""); err != nil {
+		t.Fatal(err)
+	}
+	f.lock(f.alice, prod)
+	f.mustWrite(f.alice, prod, "proc report; title 'changed'; run;\n")
+	f.verifyClean()
+
+	f.s.db.Exec("DELETE FROM file_changes WHERE rev = 2")
+	f.s.db.Exec("DELETE FROM changesets WHERE rev = 2")
+	f.s.db.Exec("UPDATE programs SET state = 'validated', state_rev = 1 WHERE path = ?", prod)
+	rep, err := f.s.Verify(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(rep.Problems, "\n"); !strings.Contains(got, "audit trail records r2, which is missing from the changeset chain") {
+		t.Errorf("verify passed a repository with its newest revision cut off:\n%s", got)
+	}
+}

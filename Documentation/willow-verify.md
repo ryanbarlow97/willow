@@ -24,6 +24,10 @@ Re-checks, in one consistent snapshot of the database (writers wait while it run
   that it is recorded in the audit chain (and every signature in the audit chain still
   exists), and that approvals were made by the review's assigned reviewer;
 - every review's scope hash, and that approved reviews carry an approval signature;
+- every review's program, requester, reviewer and state, every user's site role and whether
+  the account is active, and every review comment, against what the audit chain recorded
+  when they were made or last changed (of comments made by Willow 0.1.0 the chain holds no
+  hash, so only their number is checked);
 - that every program marked validated has exactly the program, QC program and dependencies
   its latest approval signed;
 - every output record against the digest written into the audit chain;

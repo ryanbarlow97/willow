@@ -707,9 +707,6 @@ func (s *Store) Commit(u *User, req CommitRequest) (*CommitResult, error) {
 				if exists {
 					return core.OutOfDate("cannot add %s: it already exists on the server; run 'wlw update' first", p)
 				}
-				if !core.IsNFC(p) {
-					return core.BadRequest("cannot add %s: new names must be in Unicode normalisation form C (wlw add converts them)", p)
-				}
 				if err := checkNewPath(t, p, headRev, leaving); err != nil {
 					return err
 				}
@@ -1144,6 +1141,9 @@ func (s *Store) derivedPut(kind, key string, v []byte) {
 // directory. Paths in leaving are being deleted or renamed by the same
 // commit, so they are no obstacle.
 func checkNewPath(q querier, p string, rev int64, leaving map[string]bool) error {
+	if !core.IsNFC(p) {
+		return core.BadRequest("cannot add %s: new names must be in Unicode normalisation form C (wlw add converts them)", p)
+	}
 	if dir, err := isDirAt(q, p, rev); err != nil {
 		return err
 	} else if dir {

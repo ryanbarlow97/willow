@@ -289,6 +289,12 @@ func TestUpgradeToVersion2Changesets(t *testing.T) {
 	if _, err := s.db.Exec(`INSERT INTO file_changes(rev, path, action, blob, size) VALUES (1, 'S/É.sas', 'A', ?, 2)`, h); err != nil {
 		t.Fatal(err)
 	}
+	// As that commit recorded itself in the audit trail.
+	if err := appendAudit(s.db, alice, "commit", "r1", map[string]any{
+		"id": cs.ID, "message": cs.Message, "changes": []string{"A S/É.sas"}, "released_locks": false,
+	}); err != nil {
+		t.Fatal(err)
+	}
 	s.Close()
 	s, err = OpenExisting(dir)
 	if err != nil {

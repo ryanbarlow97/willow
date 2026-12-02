@@ -22,7 +22,9 @@ Every other command runs offline against the data directory.
 
 A repository is a directory holding `willow.db` (SQLite metadata, changesets, locks, reviews,
 signatures, outputs and the audit trail) and `objects/` (content-addressed file contents).
-Back up both together. Willow's secret key, which encrypts two-factor secrets
+Back them up with [willow-backup(1)](/docs/willow-backup), which copies both as they are at
+one moment, also while the server runs; a copy of the files of a running server can be
+missing its newest revisions. Willow's secret key, which encrypts two-factor secrets
 ([willowaccess(7)](/docs/willowaccess)), is in `secret.key` there unless `--secret-key` names
 another file. Back it up separately, leaving it out of the repository's backups: a backup
 that holds both the database and the key lets anyone who has it read the secrets.
@@ -54,6 +56,9 @@ terminal.
 
 [willow-checkpoint(1)](/docs/willow-checkpoint)
 :   Print an anchor to keep outside the server.
+
+[willow-backup(1)](/docs/willow-backup)
+:   Copy a repository, also while it is being served.
 
 ## GROVE
 

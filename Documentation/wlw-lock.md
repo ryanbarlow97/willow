@@ -25,7 +25,10 @@ A lock request states which version of each file you have. The server refuses th
 your copy is out of date, so you never start editing an old version after someone hands a
 program over; run [wlw-update(1)](/docs/wlw-update) and lock again.
 
-You can also lock a path that does not exist yet, to reserve it for a new program.
+You can also lock a path that does not exist yet, to reserve it for a new program. The name
+must be one a commit could add: a name that differs from an existing file's only in letter
+case is refused. In a working copy, a name typed in another letter case than the file is
+tracked under is a lock on that file.
 
 Locks are all or nothing: if any file cannot be locked, none are. Every lock is recorded in
 the audit trail with its comment.

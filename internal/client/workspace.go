@@ -10,6 +10,7 @@ import (
 	pathpkg "path"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"syscall"
@@ -420,6 +421,26 @@ func (w *Workspace) localState(local string, m ManifestEntry, verify bool) (exis
 	}
 	_, hash = w.repoContent(local, b, m.Blob)
 	return true, hash != m.Blob || execChanged, hash, nil
+}
+
+// Unchanged reports whether a tracked file still holds the content it was
+// checked out with. It compares content as the repository stores it, so a
+// file the line-ending policy checks out with CRLF is unchanged, and it
+// always reads the file: a signature or an output record must not rest on a
+// timestamp. The executable flag is not content.
+func (w *Workspace) Unchanged(local string) (bool, error) {
+	m, tracked := w.Files[local]
+	if !tracked {
+		return false, fmt.Errorf("%s is not tracked", local)
+	}
+	exists, _, hash, err := w.localState(local, m, true)
+	if err != nil {
+		return false, err
+	}
+	if !exists {
+		return false, fmt.Errorf("%s is missing; 'wlw revert %s' restores it", local, local)
+	}
+	return hash == m.Blob, nil
 }
 
 // repoContent converts a working file's bytes to what the repository stores
@@ -1077,10 +1098,21 @@ func (w *Workspace) Update(target int64) (res *UpdateResult, err error) {
 		if err != nil {
 			return nil, err
 		}
-		if exists && modified && !contains(w.Pending.Remove, local) {
+		pendingRemove := contains(w.Pending.Remove, local)
+		if exists && modified && !pendingRemove {
 			if err := conflict(local, "delete", nil); err != nil {
 				return nil, err
 			}
+			continue
+		}
+		if exists && pendingRemove {
+			// You removed this file here ('wlw rm' deletes it) and have
+			// since written a file at its name. The server deleted the
+			// file as well, so the removal is settled; what is there now
+			// was written afterwards, and it stays, untracked.
+			delete(w.Files, local)
+			delete(w.Pending.Exec, local)
+			w.Pending.Remove = remove(w.Pending.Remove, local)
 			continue
 		}
 		// removeFile also clears directories left empty, even when the file
@@ -1857,9 +1889,33 @@ func (w *Workspace) serverName(local string) string {
 	return local
 }
 
+// spelling returns the name a file is tracked under when local names it in
+// another letter case or Unicode form. On a Windows desktop "ADAM/adsl.sas"
+// opens adam/adsl.sas, so a lock asked for by one name is a lock on the
+// other; a name that matches no tracked file is returned as it is.
+func (w *Workspace) spelling(local string) string {
+	if _, tracked := w.Files[local]; tracked {
+		return local
+	}
+	if _, moved := w.Pending.Moves[local]; moved {
+		return local
+	}
+	fold := core.FoldPath(local)
+	for l := range w.Files {
+		if core.FoldPath(l) == fold {
+			return l
+		}
+	}
+	return local
+}
+
 func (w *Workspace) Lock(locals []string, comment string) ([]store.Lock, error) {
 	if err := w.writable(); err != nil {
 		return nil, err
+	}
+	locals = slices.Clone(locals)
+	for i, l := range locals {
+		locals[i] = w.spelling(l)
 	}
 	req := store.LockRequest{Comment: comment, Bases: map[string]string{}}
 	for _, l := range locals {
@@ -1895,8 +1951,10 @@ func (w *Workspace) Unlock(locals []string, force bool, reason string) error {
 		return err
 	}
 	req := store.LockRequest{Force: force, Reason: reason}
-	for _, l := range locals {
-		req.Paths = append(req.Paths, w.RepoPath(w.serverName(l)))
+	locals = slices.Clone(locals)
+	for i, l := range locals {
+		locals[i] = w.spelling(l)
+		req.Paths = append(req.Paths, w.RepoPath(w.serverName(locals[i])))
 	}
 	if err := w.Remote.Post("/locks/release", req, nil); err != nil {
 		return err

@@ -1,9 +1,13 @@
 package store
 
 import (
+	"cmp"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"slices"
+	"strings"
 
 	"github.com/ryanbarlow97/willow/core"
 )
@@ -44,6 +48,10 @@ func (r *VerifyReport) fail(f string, a ...any) {
 //     review's assigned reviewer;
 //   - every review's scope hash, and that approved reviews carry a matching
 //     approval signature;
+//   - every revision's changeset id, every review's program, requester,
+//     reviewer and state, every user's site role and active flag, and every
+//     comment (those made before comments were hashed only by their
+//     number), against what the audit chain recorded of them;
 //   - that every validated program's current scope (program, QC program,
 //     dependencies) is exactly what its latest approval signed;
 //   - every output record against the digest in the audit chain, and every
@@ -124,9 +132,38 @@ func (s *Store) verify(t *sql.Tx, anchors []Anchor, r *VerifyReport) error {
 	}
 	r.Changesets = len(css)
 
-	// ---- audit chain; collect signature and output digests it records
+	// ---- audit chain; collect what it records of signatures, outputs,
+	// users, reviews and comments, to hold the tables against below
 	auditSigs := map[string]bool{}
 	auditOutputs := map[string]bool{}
+	type auditUser struct {
+		role   string
+		active bool
+	}
+	auditUsers := map[string]*auditUser{}
+	type auditReview struct{ path, requester, reviewer, scopeHash, state string }
+	auditReviews := map[int64]*auditReview{}
+	type auditComment struct {
+		review int64
+		author string
+		line   int
+		hash   string
+	}
+	auditComments := map[int64]auditComment{}
+	// Comments made before the trail recorded which comment an event was
+	// about. Each review holds one for every such discussion comment and
+	// request for changes, and one for such an approval if its signature
+	// says that something was said.
+	type unnamed struct{ owed, found int }
+	unnamedComments := map[int64]*unnamed{}
+	var unnamedApprovals []int64
+	unnamedOf := func(review int64) *unnamed {
+		if unnamedComments[review] == nil {
+			unnamedComments[review] = &unnamed{}
+		}
+		return unnamedComments[review]
+	}
+	auditCommits := map[int64]string{} // revision -> changeset id
 	arows, err := t.Query("SELECT seq, at, username, action, target, detail, prev_hash, hash FROM audit ORDER BY seq")
 	if err != nil {
 		return err
@@ -156,6 +193,15 @@ func (s *Store) verify(t *sql.Tx, anchors []Anchor, r *VerifyReport) error {
 		var det struct {
 			Signature string `json:"signature"`
 			Digest    string `json:"digest"`
+			Role      string `json:"role"`
+			Active    bool   `json:"active"`
+			Review    int64  `json:"review"`
+			Reviewer  string `json:"reviewer"`
+			Comment   *int64 `json:"comment"`
+			Line      int    `json:"line"`
+			ScopeHash string `json:"scope_hash"`
+			SHA256    string `json:"sha256"`
+			ID        string `json:"id"`
 		}
 		json.Unmarshal(e.Detail, &det)
 		switch e.Action {
@@ -163,6 +209,54 @@ func (s *Store) verify(t *sql.Tx, anchors []Anchor, r *VerifyReport) error {
 			auditSigs[det.Signature] = true
 		case "output.record":
 			auditOutputs[det.Digest] = true
+		case "user.create":
+			auditUsers[e.Target] = &auditUser{role: det.Role, active: true}
+		case "user.role":
+			if u := auditUsers[e.Target]; u != nil {
+				u.role = det.Role
+			}
+		case "user.active":
+			if u := auditUsers[e.Target]; u != nil {
+				u.active = det.Active
+			}
+		case "review.open":
+			auditReviews[det.Review] = &auditReview{path: e.Target, requester: e.Username, reviewer: det.Reviewer, scopeHash: det.ScopeHash, state: ReviewOpen}
+		case "commit":
+			var rev int64
+			if _, err := fmt.Sscanf(e.Target, "r%d", &rev); err == nil {
+				auditCommits[rev] = det.ID
+			}
+		case "review.approve", "review.changes_requested", "review.withdraw":
+			if x := auditReviews[det.Review]; x != nil {
+				x.state = map[string]string{"review.approve": ReviewApproved,
+					"review.changes_requested": ReviewChangesRequested, "review.withdraw": ReviewWithdrawn}[e.Action]
+			}
+			// The conclusion is kept as a comment.
+			switch {
+			case det.Comment == nil && e.Action == "review.approve":
+				unnamedApprovals = append(unnamedApprovals, det.Review)
+			case det.Comment == nil && e.Action == "review.changes_requested":
+				unnamedOf(det.Review).owed++
+			case det.Comment != nil && *det.Comment != 0:
+				auditComments[*det.Comment] = auditComment{review: det.Review, author: e.Username, hash: det.SHA256}
+			}
+		case "program.invalidated":
+			// as invalidateStates does: the program's open review is superseded
+			for _, x := range auditReviews {
+				if x.path == e.Target && x.state == ReviewOpen {
+					x.state = ReviewSuperseded
+				}
+			}
+		case "review.comment":
+			var review int64
+			if _, err := fmt.Sscanf(e.Target, "review/%d", &review); err != nil {
+				break
+			}
+			if det.Comment == nil {
+				unnamedOf(review).owed++
+			} else {
+				auditComments[*det.Comment] = auditComment{review: review, author: e.Username, line: det.Line, hash: det.SHA256}
+			}
 		}
 	}
 	arows.Close()
@@ -176,18 +270,20 @@ func (s *Store) verify(t *sql.Tx, anchors []Anchor, r *VerifyReport) error {
 		id                 int64
 		path, state, scope string
 		scopeHash          string
+		requester          string
 		reviewer           string
 		rev                int64
 		blob               string
 	}
 	reviews := map[int64]reviewRow{}
-	rrows, err := t.Query(`SELECT r.id, r.path, r.state, r.scope, r.scope_hash, u.username, r.rev, r.blob FROM reviews r JOIN users u ON u.id = r.reviewer_id`)
+	rrows, err := t.Query(`SELECT r.id, r.path, r.state, r.scope, r.scope_hash, COALESCE(q.username, ''), COALESCE(u.username, ''), r.rev, r.blob
+		FROM reviews r LEFT JOIN users u ON u.id = r.reviewer_id LEFT JOIN users q ON q.id = r.requester_id`)
 	if err != nil {
 		return err
 	}
 	for rrows.Next() {
 		var x reviewRow
-		if err := rrows.Scan(&x.id, &x.path, &x.state, &x.scope, &x.scopeHash, &x.reviewer, &x.rev, &x.blob); err != nil {
+		if err := rrows.Scan(&x.id, &x.path, &x.state, &x.scope, &x.scopeHash, &x.requester, &x.reviewer, &x.rev, &x.blob); err != nil {
 			rrows.Close()
 			return err
 		}
@@ -206,6 +302,118 @@ func (s *Store) verify(t *sql.Tx, anchors []Anchor, r *VerifyReport) error {
 		if json.Unmarshal([]byte(x.scope), &sc) != nil || sc.Program.Path != x.path || sc.Program.Rev != x.rev || sc.Program.Blob != x.blob {
 			r.fail("review #%d program, revision or content differs from its scope", x.id)
 		}
+	}
+
+	// ---- revisions, reviews, their comments and the users, against the
+	// audit chain: a row changed, added or removed directly in the database
+	// differs from what the chain recorded of it. The changeset chain alone
+	// cannot show that its newest revisions were cut off.
+	for i := range css {
+		switch id, ok := auditCommits[css[i].Rev]; {
+		case !ok:
+			r.fail("r%d is not recorded in the audit trail", css[i].Rev)
+		case id != css[i].ID:
+			r.fail("r%d is changeset %s, but the audit trail recorded %s", css[i].Rev, css[i].ID, id)
+		}
+		delete(auditCommits, css[i].Rev)
+	}
+	for _, rev := range sortedKeys(auditCommits) {
+		r.fail("audit trail records r%d, which is missing from the changeset chain (cut off?)", rev)
+	}
+	for _, id := range sortedKeys(auditReviews) {
+		a := auditReviews[id]
+		switch x, ok := reviews[id]; {
+		case !ok:
+			r.fail("audit trail records review #%d of %s, which is missing from the review table (excised?)", id, a.path)
+		case x.path != a.path || x.requester != a.requester || x.reviewer != a.reviewer:
+			r.fail("review #%d is of %s, requested by %s of %s, but the audit trail recorded it as of %s, requested by %s of %s",
+				id, x.path, x.requester, x.reviewer, a.path, a.requester, a.reviewer)
+		case x.state != ReviewApproved && x.scopeHash != a.scopeHash:
+			// Approval replaces the scope with what was signed, which the
+			// signature holds; until then it is what the request recorded.
+			r.fail("review #%d does not have the scope the audit trail recorded when it was requested", id)
+		case x.state != a.state:
+			r.fail("review #%d is %s, but the audit trail last recorded it as %s", id, x.state, a.state)
+		}
+	}
+	for _, id := range sortedKeys(reviews) {
+		if auditReviews[id] == nil {
+			r.fail("review #%d is not recorded in the audit trail", id)
+		}
+	}
+	for _, review := range unnamedApprovals {
+		// The signature, whose hash is checked below, holds what was said.
+		var said string
+		err := t.QueryRow("SELECT comment FROM signatures WHERE review_id = ? AND meaning = ?", review, MeaningApproved).Scan(&said)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if strings.TrimSpace(said) != "" {
+			unnamedOf(review).owed++
+		}
+	}
+	crows, err := t.Query("SELECT c.id, c.review_id, COALESCE(u.username, ''), c.line, c.body FROM review_comments c LEFT JOIN users u ON u.id = c.user_id ORDER BY c.id")
+	if err != nil {
+		return err
+	}
+	for crows.Next() {
+		var id, review int64
+		var line int
+		var author, body string
+		if err := crows.Scan(&id, &review, &author, &line, &body); err != nil {
+			crows.Close()
+			return err
+		}
+		if a, ok := auditComments[id]; ok {
+			if a != (auditComment{review, author, line, core.HashBytes([]byte(body))}) {
+				r.fail("comment %d on review #%d is not the comment the audit trail recorded", id, review)
+			}
+			delete(auditComments, id)
+		} else if u := unnamedOf(review); u.found == u.owed {
+			r.fail("comment %d on review #%d is not recorded in the audit trail", id, review)
+		} else if u.found++; author == "" {
+			r.fail("comment %d on review #%d was made by a user who is not in the user table", id, review)
+		}
+	}
+	crows.Close()
+	if err := crows.Err(); err != nil {
+		return err
+	}
+	for _, id := range sortedKeys(auditComments) {
+		r.fail("audit trail records comment %d on review #%d, which is missing from the comment table (excised?)", id, auditComments[id].review)
+	}
+	for _, id := range sortedKeys(unnamedComments) {
+		if u := unnamedComments[id]; u.found < u.owed {
+			r.fail("audit trail records %d comments on review #%d from before it named them, and the comment table holds %d (excised?)", u.owed, id, u.found)
+		}
+	}
+	urows, err := t.Query("SELECT username, role, active FROM users")
+	if err != nil {
+		return err
+	}
+	for urows.Next() {
+		var name, role string
+		var active bool
+		if err := urows.Scan(&name, &role, &active); err != nil {
+			urows.Close()
+			return err
+		}
+		switch a := auditUsers[name]; {
+		case a == nil:
+			r.fail("user %s is not recorded in the audit trail", name)
+		case a.role != role:
+			r.fail("user %s has the role %s, but the audit trail last recorded %s", name, role, a.role)
+		case a.active != active:
+			r.fail("user %s is active=%v, but the audit trail last recorded active=%v", name, active, a.active)
+		}
+		delete(auditUsers, name)
+	}
+	urows.Close()
+	if err := urows.Err(); err != nil {
+		return err
+	}
+	for _, name := range sortedKeys(auditUsers) {
+		r.fail("audit trail records user %s, who is missing from the user table", name)
 	}
 
 	// ---- signatures
@@ -391,4 +599,15 @@ func (s *Store) verify(t *sql.Tx, anchors []Anchor, r *VerifyReport) error {
 		}
 	}
 	return nil
+}
+
+// sortedKeys returns a map's keys in order, so that problems are reported in
+// the same order every time.
+func sortedKeys[K cmp.Ordered, V any](m map[K]V) []K {
+	keys := make([]K, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	return keys
 }

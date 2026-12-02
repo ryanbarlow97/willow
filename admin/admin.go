@@ -52,6 +52,7 @@ const usage = `  PROG init --data DIR --admin USER --name "Full Name" --email E
   PROG area members --data DIR --path P       list an area's members and their roles
   PROG verify --data DIR [--anchor FILE]...   re-check every hash chain, blob and signature
   PROG checkpoint --data DIR                  print an anchor to store outside the server
+  PROG backup --data DIR --out NEWDIR         copy the repository, also while it is being served
 `
 
 const usageNotes = `
@@ -208,6 +209,7 @@ func run(prog, cmd string, args []string) error {
 	publicURL := fs.String("public-url", "", "the address users reach the server at; wlw sign-ins must be signed for it")
 	keyPath := fs.String("secret-key", os.Getenv(SecretKeyEnv(prog)), "the key file that encrypts two-factor secrets (default DIR/"+store.SecretKeyName+")")
 	all := fs.Bool("all", false, "reset-2fa: remove every user's authenticator app")
+	out := fs.String("out", "", "backup: the new directory to write the copy to")
 	var anc, proxies anchors
 	fs.Var(&anc, "anchor", "anchor JSON file from '"+prog+" checkpoint' (repeatable)")
 	fs.Var(&proxies, "trusted-proxy", "reverse proxy address or CIDR prefix whose X-Forwarded-For names the client (repeatable, or comma separated)")
@@ -225,7 +227,7 @@ func run(prog, cmd string, args []string) error {
 		}
 	case "serve", "user add", "user add-key", "user set-password", "user set-email", "user set-role",
 		"user deactivate", "user unlock", "user reset-2fa", "area add", "area restrict", "area access",
-		"area member", "area members", "verify", "checkpoint":
+		"area member", "area members", "verify", "checkpoint", "backup":
 		// Never create a repository by accident: a mistyped --data, or an
 		// empty database file, must not become an empty repository that then
 		// "passes" verification.
@@ -528,6 +530,16 @@ func run(prog, cmd string, args []string) error {
 		}
 		b, _ := json.MarshalIndent(rep.Head, "", "  ")
 		fmt.Println(string(b))
+	case "backup":
+		if *out == "" {
+			return errors.New("usage: " + prog + " backup --data DIR --out NEWDIR")
+		}
+		rev, n, err := s.Backup(*out)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("Backed up %s at r%d to %s (%d objects; the secret key is not in it)\n", *data, rev, *out, n)
+		fmt.Printf("Check it with '%s verify --data %s'.\n", prog, *out)
 	}
 	return nil
 }

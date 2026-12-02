@@ -26,7 +26,8 @@ with [wlw-resolve(1)](/docs/wlw-resolve) first. A name that is now a directory i
 `--force` too.
 
 Committing a deletion requires the lock, like any change to an existing file. Deleting a
-controlled program retires it from the QC lifecycle and supersedes any open review.
+controlled program retires it from the QC lifecycle and supersedes any open review. A file
+added at its path later is a new program ([willowqc(7)](/docs/willowqc)).
 
 If the file changes on the server before you commit, [wlw-update(1)](/docs/wlw-update)
 reports a conflict instead of silently deleting the newer version.

@@ -1,6 +1,7 @@
 package store
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -475,5 +476,148 @@ func TestMoveOntoRetiredProgramPathDropsItsLinks(t *testing.T) {
 	}
 	if _, err := f.s.RequestQC(f.carol, x, "alice", cred(f.carol), "", ""); code(err) != "forbidden" {
 		t.Fatalf("the macro's author may QC a program never validated with it: %v", err)
+	}
+}
+
+// drop deletes path as u, who holds its lock.
+func (f *fixture) drop(u *User, path string) {
+	f.t.Helper()
+	e, err := f.s.Stat(path, 0)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	if _, err := f.s.Commit(u, CommitRequest{Message: "drop " + path, Changes: []ChangeRequest{
+		{Path: path, Op: "delete", BaseRev: f.head(), BaseBlob: e.Blob}}}); err != nil {
+		f.t.Fatalf("delete %s as %s: %v", path, u.Username, err)
+	}
+}
+
+// A file added where a validated program was deleted is a new program, as
+// one renamed there is: in development, without the old program's QC
+// program, dependencies or approval.
+func TestReAddedProgramIsANewProgram(t *testing.T) {
+	f := setup(t)
+	const x, macro, qc = "S/adam/adsl.sas", "S/macros/m.sas", "S/qc/qc_adsl.sas"
+	f.mustWrite(f.alice, macro, "%macro m; %mend;\n") // alice wrote the macro
+	f.mustWrite(f.carol, x, "old program\n")
+	f.mustWrite(f.bob, qc, "proc compare; run;\n")
+	if _, err := f.s.SetProgramLinks(f.carol, x, ptr(qc), []string{macro}); err != nil {
+		t.Fatal(err)
+	}
+	rv, err := f.s.RequestQC(f.carol, x, "bob", cred(f.carol), "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.approve(f.bob, rv.ID, ""); err != nil { // pins the macro at its only revision
+		t.Fatal(err)
+	}
+	f.lock(f.bob, x)
+	f.drop(f.bob, x)
+	f.unlock(f.bob, x)
+	f.mustWrite(f.bob, x, "new program\n")
+
+	p, err := f.s.Program(x)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.State != StateDevelopment || p.StateRev != f.head() || p.ValidatedRev != 0 || p.QCPath != "" || len(p.Deps) != 0 {
+		t.Fatalf("the new program has the old one's record: %+v", p)
+	}
+	rows, err := f.s.Tracker(x)
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("tracker: %d rows, %v", len(rows), err)
+	}
+	if r := rows[0]; r.LastReview != "" || r.LastReviewBy != "" || r.LastReviewer != "" || r.ValidatedAt != "" {
+		t.Fatalf("the tracker shows the old program's review for the new one: %+v", r)
+	}
+	if q, _ := f.s.Program(qc); q.Role != "production" {
+		t.Fatalf("the old program's QC partner is still in the %s role", q.Role)
+	}
+	// Whoever wrote the deleted program stays an author at this path, as
+	// for a path that was never validated: deleting a program and adding
+	// it again does not make its author independent of it.
+	if _, err := f.s.RequestQC(f.bob, x, "carol", cred(f.bob), "", ""); code(err) != "forbidden" {
+		t.Fatalf("the deleted program's author may QC what was added in its place: %v", err)
+	}
+	// The macro is declared again: its author has never been cleared for
+	// this program, whatever the deleted program's approval pinned.
+	if _, err := f.s.SetProgramLinks(f.bob, x, nil, []string{macro}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.s.RequestQC(f.bob, x, "alice", cred(f.bob), "", ""); code(err) != "forbidden" {
+		t.Fatalf("the macro's author may QC a program never validated with it: %v", err)
+	}
+}
+
+// The history and the log of a deleted file follow it back through a rename,
+// as they do while it exists: its last life ends with the deletion.
+func TestHistoryOfADeletedFileFollowsItsRename(t *testing.T) {
+	f := setup(t)
+	const old, nu = "S/adam/adsl.sas", "S/adam/adsl_main.sas"
+	f.mustWrite(f.alice, old, "data adsl;\nrun;\n")
+	f.lock(f.alice, old)
+	if _, err := f.move(f.alice, old, nu, "data adsl;\n  set dm;\nrun;\n"); err != nil {
+		t.Fatal(err)
+	}
+	f.drop(f.alice, nu)
+
+	var got []string
+	hist, err := f.s.History(nu, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range hist {
+		got = append(got, fmt.Sprintf("r%d %s %s", v.Rev, v.Action, v.Path))
+	}
+	if want := "r1 A " + old + ", r2 A " + nu + ", r3 D " + nu; strings.Join(got, ", ") != want {
+		t.Fatalf("history %v\nwant    %s", got, want)
+	}
+	got = nil
+	cs, err := f.s.Log(nu, 0, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range cs {
+		got = append(got, fmt.Sprintf("r%d", c.Rev))
+	}
+	if strings.Join(got, " ") != "r3 r2 r1" {
+		t.Fatalf("log %v, want r3 r2 r1", got)
+	}
+
+	// A directory that stands where the file was is listed as a directory.
+	f.mustWrite(f.alice, nu+"/notes.txt", "kept\n")
+	cs, err = f.s.Log(nu, 0, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cs) != 3 || cs[0].Rev != 4 || cs[2].Rev != 2 {
+		t.Fatalf("log of the directory: %d changesets, want r4 r3 r2", len(cs))
+	}
+}
+
+// A file that was binary and is text now is attributed from its first text
+// version; blame refuses only a version that is binary itself.
+func TestBlameStartsWhereAFileBecameText(t *testing.T) {
+	f := setup(t)
+	const p = "S/adam/spec.txt"
+	f.mustWrite(f.alice, p, "one\n")
+	f.lock(f.alice, p)
+	f.mustWrite(f.alice, p, "PK\x03\x04\x00\x00")
+	f.mustWrite(f.alice, p, "one\ntwo\n")
+	f.unlock(f.alice, p)
+	f.lock(f.bob, p)
+	f.mustWrite(f.bob, p, "one\ntwo\nthree\n")
+
+	for range 2 { // the second time from the cache
+		bl, err := f.s.Blame(p, 0, nil)
+		if err != nil {
+			t.Fatalf("blame of a file that was binary once: %v", err)
+		}
+		if len(bl) != 3 || bl[0].Rev != 3 || bl[1].Rev != 3 || bl[2].Rev != 4 || bl[2].Author != "bob" {
+			t.Fatalf("blame %+v", bl)
+		}
+	}
+	if _, err := f.s.Blame(p, 2, nil); code(err) != "bad_request" {
+		t.Fatalf("blame of the binary version: %v", err)
 	}
 }

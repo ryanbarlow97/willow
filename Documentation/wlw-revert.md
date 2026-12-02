@@ -19,6 +19,10 @@ cancels scheduled additions and removals. Reverting a renamed file
 ([wlw-mv(1)](/docs/wlw-mv)) undoes the rename: the file goes back to its old name, as it was.
 Restored files are writable only if you hold their lock.
 
+A file you removed is not restored while another file has its name in another letter case:
+one you renamed or added, or, on Windows and macOS, any file written in its place. Rename
+that file or move it away first.
+
 A file in conflict is refused, as `git checkout` refuses an unmerged path: settle it with
 [wlw-resolve(1)](/docs/wlw-resolve) instead. `wlw resolve --theirs` discards your version.
 

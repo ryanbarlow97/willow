@@ -388,6 +388,14 @@ func (t *Tx) User(id int64) (*User, error) {
 	return scanUser(t.t.QueryRow("SELECT "+userCols+" FROM users WHERE id = ?", id))
 }
 
+// ClearFailures is (*Store).ClearFailures within the transaction: for a
+// change that an Attempt allowed and that is made in t, so that the change
+// and the forgetting of the failures before it commit together.
+func (t *Tx) ClearFailures(u *User, scope string) error {
+	_, err := t.t.Exec("DELETE FROM auth_failures WHERE user_id = ? AND scope = ?", u.ID, scope)
+	return err
+}
+
 // StillSignedIn fails with ErrSignInExpired if u is bound to a password
 // (Authenticate, CheckPassword, ConfirmPassword, BindPassword) that is no
 // longer the account's: it has been changed or reset since. A change made

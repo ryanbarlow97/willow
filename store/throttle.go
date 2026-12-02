@@ -524,8 +524,7 @@ func (s *Store) audited(t *sql.Tx, k accountScope, target string, actor *User, a
 
 func (s *Store) clearAccountFailures(userID int64, scope string) error {
 	return s.tx(func(t *sql.Tx) error {
-		_, err := t.Exec("DELETE FROM auth_failures WHERE user_id = ? AND scope = ?", userID, scope)
-		return err
+		return (&Tx{t: t, s: s}).ClearFailures(&User{ID: userID}, scope)
 	})
 }
 

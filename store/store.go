@@ -487,15 +487,19 @@ func OpenExisting(dir string, opts ...Option) (*Store, error) {
 		defer rt.Rollback()
 		var rows *sql.Rows
 		if rows, err = rt.Query(`SELECT name FROM sqlite_master WHERE type = 'table'`); err == nil {
-			for rows.Next() {
+			for rows.Next() && err == nil {
 				var n string
-				rows.Scan(&n)
-				have[n] = true
+				if err = rows.Scan(&n); err == nil {
+					have[n] = true
+				}
+			}
+			if err == nil {
+				err = rows.Err()
 			}
 			rows.Close()
 		}
 	}
-	if have["meta"] {
+	if err == nil && have["meta"] {
 		mrows, merr := rt.Query("SELECT key FROM meta")
 		if merr != nil {
 			db.Close()

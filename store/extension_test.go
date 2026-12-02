@@ -759,8 +759,11 @@ func TestExtensionTablesStayRequired(t *testing.T) {
 			for version, e := range map[string]*Extension{"the later version": later, "the earlier version": n.extension()} {
 				// Each in a copy of the repository that has lost this
 				// table alone.
+				// The copy is made by the earlier version, the last to
+				// have opened the repository: what it recorded is what
+				// the copy holds.
 				copyDir := filepath.Join(t.TempDir(), "copy")
-				if s, err = OpenExisting(dir, WithExtension(later)); err != nil {
+				if s, err = OpenExisting(dir, WithExtension(n.extension())); err != nil {
 					t.Fatal(err)
 				}
 				_, _, err := s.Backup(copyDir)

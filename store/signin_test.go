@@ -3,7 +3,6 @@ package store
 import (
 	"errors"
 	"strings"
-	"sync"
 	"testing"
 )
 
@@ -162,27 +161,39 @@ func TestAttempt(t *testing.T) {
 		ad.Done()
 	}
 
-	// Concurrent guesses cannot overrun what is left of the allowance, and
-	// the one that uses it up answers as the lockout does.
+	// Concurrent guesses cannot overrun what is left of the allowance: while
+	// as many are being checked as it has left, the others are turned away
+	// unchecked. The guesses are held at their check until the others have
+	// been answered, so the test does not depend on which is quicker. The
+	// one that uses the allowance up answers as the lockout does.
 	a.Admission = nil
-	var wg sync.WaitGroup
-	var mu sync.Mutex
-	codes := map[string]int{}
-	for range 4 * MaxFailures {
-		wg.Add(1)
+	const guesses, left = 4 * MaxFailures, MaxFailures - 1
+	hold := make(chan struct{})
+	answers := make(chan string, guesses)
+	for range guesses {
 		go func() {
-			defer wg.Done()
-			err := f.s.Attempt(f.alice, a, wrong)
-			mu.Lock()
-			codes[errCode(err)]++
-			mu.Unlock()
+			answers <- errCode(f.s.Attempt(f.alice, a, func() (bool, error) { <-hold; return false, nil }))
 		}()
 	}
-	wg.Wait()
+	for range guesses - left {
+		if c := <-answers; c != "busy" {
+			t.Fatalf("a guess beyond the allowance was answered %q", c)
+		}
+	}
+	if n := f.failures(f.alice, ScopeSignIn); n != 1 {
+		t.Fatalf("%d failures counted while the guesses are being checked", n)
+	}
+	close(hold)
+	codes := map[string]int{}
+	for range left {
+		codes[<-answers]++
+	}
 	if n := f.failures(f.alice, ScopeSignIn); n != MaxFailures {
 		t.Fatalf("%d failures counted, want %d", n, MaxFailures)
 	}
-	if codes["unauthorized"] != MaxFailures-2 || codes[""] != 0 {
+	// Each answers by what was counted when it looked: the last as the
+	// lockout does, and one before it too if the last was counted first.
+	if codes["unauthorized"]+codes[CodeTooManyAttempts] != left || codes[CodeTooManyAttempts] == 0 {
 		t.Fatalf("answers: %v", codes)
 	}
 	if err := f.s.Attempt(f.alice, a, func() (bool, error) { t.Error("checked while locked out"); return true, nil }); errCode(err) != CodeTooManyAttempts {

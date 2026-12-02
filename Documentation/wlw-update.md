@@ -50,6 +50,10 @@ A file you renamed but have not committed ([wlw-mv(1)](/docs/wlw-mv)) stays rena
 path changed on the server, or someone added a file at its new path, `update` stops before
 changing anything and asks you to rename it back first.
 
+On Windows and macOS `ADSL.sas` and `adsl.sas` are one file. When someone renames a file to
+another spelling of its name, your copy is renamed too and keeps the changes you have not
+committed.
+
 Finally, every clean tracked file is made writable if you hold its lock and read-only if you
 do not, so a lock taken elsewhere (from another working copy, or through the API), or broken
 by an administrator, is reflected on disk.

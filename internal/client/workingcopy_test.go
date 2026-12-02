@@ -825,3 +825,350 @@ func TestUnlockReleasesALockUnderTheTypedSpelling(t *testing.T) {
 		t.Fatalf("still locked: %s", got)
 	}
 }
+
+// foldsCase reports whether the file system holding dir takes names that
+// differ in letter case for one file, as Windows and macOS do.
+func foldsCase(dir string) bool {
+	p := filepath.Join(dir, "Probe")
+	os.WriteFile(p, nil, 0o644)
+	defer os.Remove(p)
+	_, err := os.Stat(filepath.Join(dir, "pROBE"))
+	return err == nil
+}
+
+// names lists a directory as the file system spells it.
+func names(t *testing.T, dir string) string {
+	t.Helper()
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, e := range ents {
+		if e.Name() != metaDir {
+			out = append(out, e.Name())
+		}
+	}
+	return strings.Join(out, ",")
+}
+
+// Where letter case is not told apart, a file renamed on the server to
+// another spelling of its name is the same file here. A copy edited here
+// follows the rename and keeps the edit. It used to become a deletion in
+// conflict beside an addition in conflict, and resolving the first deleted
+// the file the second was about.
+func TestUpdateFollowsACaseOnlyRenameOfAnEditedFile(t *testing.T) {
+	s, srv := twoUsers(t)
+	a := newWorkspace(t, s, srv, "alice", "S/CSR")
+	if !foldsCase(a.Dir) {
+		t.Skip("this file system tells letter case apart")
+	}
+	rename := func(from, to, content string) {
+		t.Helper()
+		if _, err := a.Lock([]string{from}, ""); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.Move(from, to); err != nil {
+			t.Fatal(err)
+		}
+		if content != "" {
+			write(t, a, to, content, 0o644)
+		}
+	}
+	commit := func(msg string) {
+		t.Helper()
+		if _, err := a.Commit(msg, nil, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(t, a, "ADAM/ADSL.sas", "data adsl; run;\n", 0o644)
+	write(t, a, "ADAM/adae.sas", "data adae; run;\n", 0o644)
+	if _, err := a.Add([]string{"ADAM/ADSL.sas", "ADAM/adae.sas"}); err != nil {
+		t.Fatal(err)
+	}
+	commit("add")
+	b := newWorkspace(t, s, srv, "bob", "S/CSR")
+	// As on Windows: an executable flag is kept by wlw, not by the file.
+	noBits := false
+	b.Cfg.ExecBits = &noBits
+	write(t, b, "ADAM/ADSL.sas", "bob's edit\n", 0o644)
+	check := func(conflicts, status, dir, file string) *UpdateResult {
+		t.Helper()
+		res, err := b.Update(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Join(res.Conflicts, ","); got != conflicts {
+			t.Fatalf("conflicts %q, want %q", got, conflicts)
+		}
+		if got := statusOf(t, b); got != status {
+			t.Fatalf("status %q, want %q", got, status)
+		}
+		if got := names(t, b.Dir); got != dir {
+			t.Fatalf("the working copy holds %q, want %q", got, dir)
+		}
+		if got := names(t, filepath.Join(b.Dir, dir)); got != file {
+			t.Fatalf("%s holds %q, want %q", dir, got, file)
+		}
+		if got, _ := os.ReadFile(b.Abs(dir + "/adsl.sas")); string(got) != "bob's edit\n" {
+			t.Fatalf("the edit is gone: %q", got)
+		}
+		return res
+	}
+
+	// The file is renamed: the edit follows, and nothing is in conflict.
+	rename("ADAM/ADSL.sas", "ADAM/adsl.sas", "")
+	commit("lower case")
+	check("", "M ADAM/adsl.sas", "ADAM", "adae.sas,adsl.sas")
+
+	// Renamed and changed: one conflict, under the new name.
+	rename("ADAM/adsl.sas", "ADAM/Adsl.sas", "data adsl; set dm; run;\n")
+	commit("capital, and a change")
+	check("ADAM/Adsl.sas", "C ADAM/Adsl.sas", "ADAM", "Adsl.sas,adae.sas")
+	if c := b.Conflicts["ADAM/Adsl.sas"]; c.Kind != "modify" {
+		t.Fatalf("a %s conflict, want modify", c.Kind)
+	}
+	if err := b.Resolve("ADAM/Adsl.sas", "mine"); err != nil {
+		t.Fatal(err)
+	}
+
+	// The directory is renamed, and the file in it once more: both are
+	// renamed here, and so is what else the directory holds: a second
+	// edited file, a file nobody edited, a file scheduled for addition,
+	// typed in a spelling of its own, a file renamed into the directory
+	// here, and an edited file that was deleted in the same revision,
+	// which is the one conflict. An executable flag set here stays with
+	// its file.
+	write(t, a, "ADAM/admh.sas", "data admh; run;\n", 0o644)
+	write(t, a, "ADAM/adlb.sas", "data adlb; run;\n", 0o644)
+	write(t, a, "dm.sas", "data dm; run;\n", 0o644)
+	if _, err := a.Add([]string{"ADAM/admh.sas", "ADAM/adlb.sas", "dm.sas"}); err != nil {
+		t.Fatal(err)
+	}
+	commit("one more")
+	if _, err := b.Update(0); err != nil {
+		t.Fatal(err)
+	}
+	write(t, b, "ADAM/adae.sas", "bob's other edit\n", 0o644)
+	write(t, b, "ADAM/admh.sas", "bob's third edit\n", 0o644)
+	write(t, b, "AdAm/advs.sas", "data advs; run;\n", 0o644)
+	if _, err := b.Add([]string{"AdAm/advs.sas"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Chmod([]string{"ADAM/Adsl.sas", "AdAm/advs.sas"}, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Move("dm.sas", "ADAM/addm.sas"); err != nil {
+		t.Fatal(err)
+	}
+	rename("ADAM/Adsl.sas", "adam/ADSL.sas", "")
+	rename("ADAM/adae.sas", "adam/adae.sas", "")
+	rename("ADAM/adlb.sas", "adam/ADLB.sas", "")
+	if _, err := a.Lock([]string{"ADAM/admh.sas"}, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Remove([]string{"ADAM/admh.sas"}, false); err != nil {
+		t.Fatal(err)
+	}
+	commit("lower-case directory")
+	res := check("adam/admh.sas", "M adam/ADSL.sas, M adam/adae.sas, R adam/addm.sas <dm.sas, C adam/admh.sas, A adam/advs.sas", "adam", "ADLB.sas,ADSL.sas,adae.sas,addm.sas,admh.sas,advs.sas")
+	if got := strings.Join(res.Updated, ","); got != "adam/ADLB.sas,adam/ADSL.sas,adam/adae.sas" {
+		t.Fatalf("update reports %q as renamed", got)
+	}
+	if len(b.Pending.Moves) != 1 || b.Pending.Moves["adam/addm.sas"] != "dm.sas" {
+		t.Fatalf("the rename made here is recorded as %v", b.Pending.Moves)
+	}
+	if len(b.Pending.Exec) != 2 || !b.Pending.Exec["adam/ADSL.sas"] || !b.Pending.Exec["adam/advs.sas"] {
+		t.Fatalf("executable flags after the renames: %v", b.Pending.Exec)
+	}
+	// Keeping the deleted file adds it again, under the directory's name.
+	if err := b.Resolve("adam/admh.sas", "mine"); err != nil {
+		t.Fatal(err)
+	}
+	if got := statusOf(t, b); got != "M adam/ADSL.sas, M adam/adae.sas, R adam/addm.sas <dm.sas, A adam/admh.sas, A adam/advs.sas" {
+		t.Fatalf("status after keeping the deleted file: %q", got)
+	}
+}
+
+// What the renaming leaves alone. An update that is refused because of a
+// rename made here changes nothing, as the manual says, so it renames
+// nothing either. And a file removed here and written again under another
+// spelling of its name, or of its directory's, is not the file the server
+// renamed: the removal is settled, as for any file deleted on both sides,
+// and what was written is in conflict with the file that has the name now.
+func TestUpdateRenamesOnlyTheFileItFollows(t *testing.T) {
+	s, srv := twoUsers(t)
+	a := newWorkspace(t, s, srv, "alice", "S/CSR")
+	if !foldsCase(a.Dir) {
+		t.Skip("this file system tells letter case apart")
+	}
+	rename := func(from, to string) {
+		t.Helper()
+		if _, err := a.Lock([]string{from}, ""); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.Move(from, to); err != nil {
+			t.Fatal(err)
+		}
+	}
+	commit := func(w *Workspace, msg string) {
+		t.Helper()
+		if _, err := w.Commit(msg, nil, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	all := []string{"ADAM/ADSL.sas", "ADAM/adae.sas", "ADSL.sas", "dm.sas"}
+	for _, name := range all {
+		write(t, a, name, "data "+name+"; run;\n", 0o644)
+	}
+	if _, err := a.Add(all); err != nil {
+		t.Fatal(err)
+	}
+	commit(a, "add")
+	b := newWorkspace(t, s, srv, "bob", "S/CSR")
+	refused := func(why, holds string) {
+		t.Helper()
+		if _, err := b.Update(0); err == nil || !strings.Contains(err.Error(), why) {
+			t.Fatalf("update answered %v, want it refused: %s", err, why)
+		}
+		if got := names(t, b.Dir); got != holds {
+			t.Fatalf("a refused update left %q, want %q", got, holds)
+		}
+	}
+	replace := func(removed, written string) {
+		t.Helper()
+		if err := b.Remove([]string{removed}, false); err != nil {
+			t.Fatal(err)
+		}
+		write(t, b, written, "bob's own\n", 0o644)
+		if _, err := b.Add([]string{written}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	conflict := func(local, holds string) {
+		t.Helper()
+		res, err := b.Update(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := statusOf(t, b); got != "C "+local || strings.Join(res.Conflicts, ",") != local {
+			t.Fatalf("status %q, conflicts %v, want one conflict on %s", got, res.Conflicts, local)
+		}
+		if got, _ := os.ReadFile(b.Abs(local)); string(got) != "bob's own\n" {
+			t.Fatalf("what was written is gone: %q", got)
+		}
+		if got := names(t, b.Dir); got != holds {
+			t.Fatalf("the working copy holds %q, want %q", got, holds)
+		}
+		if err := b.Resolve(local, "theirs"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// The source of a rename made here changed.
+	if err := b.Move("dm.sas", "dm2.sas"); err != nil {
+		t.Fatal(err)
+	}
+	rename("ADSL.sas", "adsl.sas")
+	if _, err := a.Lock([]string{"dm.sas"}, ""); err != nil {
+		t.Fatal(err)
+	}
+	write(t, a, "dm.sas", "data dm; set raw.dm; run;\n", 0o644)
+	commit(a, "lower case, and a change")
+	refused("dm.sas changed on the server", "ADAM,ADSL.sas,dm2.sas")
+	if err := b.Move("dm2.sas", "dm.sas"); err != nil {
+		t.Fatal(err)
+	}
+
+	// A file removed and written again under the other spelling.
+	replace("ADSL.sas", "adsl.sas")
+	conflict("adsl.sas", "ADAM,adsl.sas,dm.sas")
+
+	// The name a file was renamed to here was taken, in the spelling the
+	// server gave its directory.
+	if err := b.Move("dm.sas", "ADAM/addm.sas"); err != nil {
+		t.Fatal(err)
+	}
+	rename("ADAM/ADSL.sas", "adam/ADSL.sas")
+	rename("ADAM/adae.sas", "adam/adae.sas")
+	write(t, a, "adam/addm.sas", "data addm; run;\n", 0o644)
+	if _, err := a.Add([]string{"adam/addm.sas"}); err != nil {
+		t.Fatal(err)
+	}
+	commit(a, "lower-case directory, and one more")
+	refused("adam/addm.sas was added on the server", "ADAM,adsl.sas")
+	if err := b.Move("ADAM/addm.sas", "dm.sas"); err != nil {
+		t.Fatal(err)
+	}
+
+	// A file removed and written again in a directory that is renamed.
+	replace("ADAM/ADSL.sas", "adam/ADSL.sas")
+	conflict("adam/ADSL.sas", "adam,adsl.sas,dm.sas")
+
+	// A file renamed here from the directory's new spelling to the old
+	// one is, once the directory is renamed, where the server has it: no
+	// rename is left to commit.
+	for _, name := range []string{"ADSL.sas", "adae.sas", "addm.sas"} {
+		rename("adam/"+name, "Adam/"+name)
+	}
+	commit(a, "capital")
+	write(t, b, "Adam/advs.sas", "data advs; run;\n", 0o644)
+	if _, err := b.Add([]string{"Adam/advs.sas"}); err != nil {
+		t.Fatal(err)
+	}
+	commit(b, "one more")
+	if err := b.Move("Adam/advs.sas", "adam/advs.sas"); err != nil {
+		t.Fatal(err)
+	}
+	rename("dm.sas", "DM.sas")
+	commit(a, "later")
+	res, err := b.Update(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := statusOf(t, b); got != "" || len(b.Pending.Moves) != 0 {
+		t.Fatalf("status %q, renames %v", got, b.Pending.Moves)
+	}
+	if m := b.Files["Adam/advs.sas"]; m.Rev != res.Rev {
+		t.Fatalf("the file is at r%d after an update to r%d", m.Rev, res.Rev)
+	}
+	if got := names(t, b.Dir); got != "Adam,DM.sas,adsl.sas" {
+		t.Fatalf("the working copy holds %q", got)
+	}
+}
+
+// A file removed here leaves its name free, in any spelling of it, for a
+// file renamed here: update goes ahead, and one commit takes both.
+func TestUpdateAllowsARenameOntoARemovedName(t *testing.T) {
+	s, srv := twoUsers(t)
+	a := newWorkspace(t, s, srv, "alice", "S/CSR")
+	write(t, a, "adsl.sas", "data adsl; run;\n", 0o644)
+	write(t, a, "dm.sas", "data dm; run;\n", 0o644)
+	if _, err := a.Add([]string{"adsl.sas", "dm.sas"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Commit("add", nil, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Lock([]string{"adsl.sas", "dm.sas"}, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Remove([]string{"adsl.sas"}, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Move("dm.sas", "ADSL.sas"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Update(0); err != nil {
+		t.Fatal(err)
+	}
+	if got := statusOf(t, a); got != "R ADSL.sas <dm.sas, D adsl.sas" {
+		t.Fatalf("status %q", got)
+	}
+	if _, err := a.Commit("one for the other", nil, true); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := serverFile(t, s, "S/CSR/ADSL.sas"); got != "data dm; run;\n" {
+		t.Fatalf("the server has %q", got)
+	}
+}

@@ -1002,15 +1002,36 @@ func (w *Workspace) Update(target int64) (res *UpdateResult, err error) {
 	// A file renamed here (wlw mv) is still at its old path on the server:
 	// that entry is the file's, and nothing is written or deleted for it. If
 	// the old path changed on the server, or the new one was taken, the
-	// rename cannot simply be committed later, so nothing is touched.
+	// rename cannot simply be committed later, so nothing is touched. The
+	// new path is taken under any spelling of it: the server has no two
+	// names that differ only in letter case. Another spelling is free if
+	// it is the rename's own source or a file removed here, which the
+	// same commit takes away.
+	var spelled map[string]string
+	if len(w.Pending.Moves) > 0 {
+		spelled = spellings(server)
+	}
 	for to, from := range w.Pending.Moves {
 		e, ok := server[from]
 		if !ok || e.Blob != w.Files[to].Blob || e.Exec != w.Files[to].Exec {
 			return nil, fmt.Errorf("%s changed on the server after you renamed it to %s; rename it back with 'wlw mv %s %s', then update", from, to, to, from)
 		}
-		if _, taken := server[to]; taken {
-			return nil, fmt.Errorf("%s was added on the server after you renamed %s to it; rename it back with 'wlw mv %s %s', then update", to, from, to, from)
+		if name, taken := spelled[core.FoldPath(to)]; taken && (name == to || name != from && !contains(w.Pending.Remove, name)) {
+			return nil, fmt.Errorf("%s was added on the server after you renamed %s to it; rename it back with 'wlw mv %s %s', then update", name, from, to, from)
 		}
+	}
+	// Where letter case is not told apart, a file the server now lists
+	// under another spelling of its name is this file, renamed. It is
+	// renamed here before anything is compared, with what it holds, so
+	// that everything below knows it by the server's name: an edited copy
+	// follows the rename, and is not a deletion in conflict beside an
+	// addition in conflict.
+	respelt, err := w.followSpelling(server)
+	touched = len(respelt) > 0
+	if err != nil {
+		return nil, err
+	}
+	for _, from := range w.Pending.Moves {
 		delete(server, from)
 	}
 	// A tracked file missing from the listing is only deleted if the server
@@ -1153,6 +1174,8 @@ func (w *Workspace) Update(target int64) (res *UpdateResult, err error) {
 				}
 				m.Exec = e.Exec
 				res.Updated = append(res.Updated, local)
+			} else if respelt[local] {
+				res.Updated = append(res.Updated, local) // only renamed
 			}
 			m.Rev = rev
 			w.Files[local] = m
@@ -1298,6 +1321,231 @@ func (w *Workspace) fetchAttributes(rev int64) (string, error) {
 	}
 	data, err := w.Remote.Blob(w.Cache, e.Blob)
 	return string(data), err
+}
+
+// followSpelling renames each tracked file the server lists under another
+// spelling of its name, where the two spellings are one file here (letter
+// case on Windows and macOS). A rename is recorded as soon as it is made,
+// also when a later one fails, so that what the working copy knows by name
+// is always spelled as it is on disk. It returns the new names of the files
+// it renamed or set out to rename.
+func (w *Workspace) followSpelling(server map[string]store.Entry) (renamed map[string]bool, err error) {
+	renamed = map[string]bool{}
+	var spelled map[string]string // the server's names, by what they fold to
+	var dirs [][]string           // the directories renamed so far
+	for _, key := range keys(w.Files) {
+		local := key
+		for _, dir := range dirs {
+			local = under(dir, local)
+		}
+		if _, ok := server[local]; ok || !w.included(local) {
+			continue
+		}
+		if _, moved := w.Pending.Moves[local]; moved {
+			continue // not on the server under this name at all
+		}
+		if contains(w.Pending.Remove, key) {
+			// Removed here, and so not renamed with its directory
+			// either: a file at this name now is one written since,
+			// which the usual rules below deal with.
+			continue
+		}
+		if spelled == nil {
+			spelled = spellings(server)
+		}
+		to, ok := spelled[core.FoldPath(local)]
+		if _, tracked := w.Files[to]; !ok || tracked {
+			continue
+		}
+		if one, err := w.oneFile(local, to); err != nil {
+			return renamed, err
+		} else if !one {
+			continue
+		}
+		renamed[to] = true
+		done, err := w.respell(local, to)
+		for _, dir := range done {
+			w.rekey(dir, renamed)
+			local = under(dir, local)
+		}
+		dirs = append(dirs, done...)
+		if err != nil {
+			return renamed, err
+		}
+		if local != to {
+			w.retrack(local, to)
+		}
+	}
+	return renamed, nil
+}
+
+// spellings returns the server's names, by what they fold to.
+func spellings(server map[string]store.Entry) map[string]string {
+	spelled := make(map[string]string, len(server))
+	for name := range server {
+		spelled[core.FoldPath(name)] = name
+	}
+	return spelled
+}
+
+// oneFile reports whether local and to, two spellings of a name, are one
+// file here under one entry. Where letter case is told apart they are two
+// files, or two entries for one: hard links.
+func (w *Workspace) oneFile(local, to string) (bool, error) {
+	st, err := w.lstat(local)
+	if err != nil || !st.Mode().IsRegular() {
+		return false, nil
+	}
+	if other, err := w.lstat(to); err != nil || !os.SameFile(st, other) {
+		return false, nil
+	}
+	// The entry may have the new spelling already, as a directory does
+	// once a file in it was renamed.
+	from, dst := strings.Split(local, "/"), strings.Split(to, "/")
+	i := 0
+	for i < len(dst)-1 && i < len(from)-1 && from[i] == dst[i] {
+		i++
+	}
+	names, err := listed(w.Abs(strings.Join(dst[:i], "/")))
+	if err != nil {
+		return false, err
+	}
+	return !(names[from[i]] && names[dst[i]]), nil
+}
+
+// respell gives a working file another spelling of its name, one directory
+// at a time, so the names on disk are the ones the repository has. It
+// returns the directories it renamed, each as the names that lead to it.
+func (w *Workspace) respell(local, to string) (dirs [][]string, err error) {
+	from, dst := strings.Split(local, "/"), strings.Split(to, "/")
+	for i := 0; i < len(dst) && i < len(from); i++ {
+		if from[i] == dst[i] {
+			continue
+		}
+		dir := w.Abs(strings.Join(dst[:i], "/"))
+		old, new := filepath.Join(dir, from[i]), filepath.Join(dir, dst[i])
+		if err := os.Rename(old, new); err != nil {
+			return dirs, err
+		}
+		names, err := listed(dir)
+		if err != nil {
+			return dirs, err
+		}
+		if !names[dst[i]] {
+			// Windows and macOS rename in one step. Linux with case
+			// folding takes the two names for one entry and does
+			// nothing, so there the entry goes by way of a third name.
+			tmp := filepath.Join(dir, ".willow-respell-"+dst[i])
+			if _, err := os.Lstat(tmp); err == nil {
+				return dirs, fmt.Errorf("cannot rename %s: %s is in the way", old, tmp)
+			}
+			if err := os.Rename(old, tmp); err != nil {
+				return dirs, err
+			}
+			if err := os.Rename(tmp, new); err != nil {
+				if back := os.Rename(tmp, old); back != nil {
+					return dirs, fmt.Errorf("%w; %s is now %s", err, old, tmp)
+				}
+				return dirs, err
+			}
+		}
+		if i < len(dst)-1 {
+			dirs = append(dirs, dst[:i+1])
+		}
+	}
+	return dirs, nil
+}
+
+// under returns local with dir as the spelling of that directory, if local
+// is in it, however local spelled it.
+func under(dir []string, local string) string {
+	parts := strings.Split(local, "/")
+	if len(parts) <= len(dir) {
+		return local
+	}
+	for i := range dir {
+		if core.FoldPath(parts[i]) != core.FoldPath(dir[i]) {
+			return local
+		}
+	}
+	return strings.Join(append(slices.Clone(dir), parts[len(dir):]...), "/")
+}
+
+// rekey makes dir the spelling of that directory in everything the working
+// copy records by name: tracked files, conflicts, flags, and what is
+// scheduled to be added or renamed. A file scheduled for removal keeps the
+// name it was removed under, which the usual rules then settle. The tracked
+// files this gives another name are added to renamed.
+func (w *Workspace) rekey(dir []string, renamed map[string]bool) {
+	removed := make(map[string]bool, len(w.Pending.Remove))
+	for _, l := range w.Pending.Remove {
+		removed[l] = true
+	}
+	name := func(l string) string {
+		if removed[l] {
+			return l
+		}
+		return under(dir, l)
+	}
+	for _, l := range keys(w.Files) {
+		if nl := name(l); nl != l {
+			w.Files[nl] = w.Files[l]
+			delete(w.Files, l)
+			renamed[nl] = true
+		}
+	}
+	for _, l := range keys(w.Conflicts) {
+		if nl := name(l); nl != l {
+			c := w.Conflicts[l]
+			c.Path = nl
+			w.Conflicts[nl] = c
+			delete(w.Conflicts, l)
+		}
+	}
+	for _, l := range keys(w.Pending.Exec) {
+		if nl := name(l); nl != l {
+			w.Pending.Exec[nl] = w.Pending.Exec[l]
+			delete(w.Pending.Exec, l)
+		}
+	}
+	for _, l := range keys(w.Pending.Moves) {
+		if nl := name(l); nl != l {
+			// A file renamed here to the old spelling of the name the
+			// server has it under is no longer renamed.
+			if from := w.Pending.Moves[l]; from != nl {
+				w.Pending.Moves[nl] = from
+			}
+			delete(w.Pending.Moves, l)
+		}
+	}
+	for i, l := range w.Pending.Add {
+		w.Pending.Add[i] = under(dir, l)
+	}
+}
+
+// retrack records a tracked file under another name.
+func (w *Workspace) retrack(from, to string) {
+	w.Files[to] = w.Files[from]
+	delete(w.Files, from)
+	if c, ok := w.Conflicts[from]; ok {
+		c.Path = to
+		w.Conflicts[to] = c
+		delete(w.Conflicts, from)
+	}
+	if v, ok := w.Pending.Exec[from]; ok {
+		w.Pending.Exec[to] = v
+		delete(w.Pending.Exec, from)
+	}
+}
+
+// listed returns the names in dir, as they are spelled there.
+func listed(dir string) (map[string]bool, error) {
+	ents, err := os.ReadDir(dir)
+	names := make(map[string]bool, len(ents))
+	for _, e := range ents {
+		names[walkName(e.Name())] = true
+	}
+	return names, err
 }
 
 // removeFile deletes a working file (inside the workspace only) and then any

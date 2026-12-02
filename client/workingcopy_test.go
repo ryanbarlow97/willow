@@ -1,6 +1,7 @@
 package client
 
 import (
+	"database/sql"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -783,7 +784,14 @@ func TestUnlockReleasesALockUnderTheTypedSpelling(t *testing.T) {
 	bob, _ := s.UserByName("bob")
 	old := func() {
 		t.Helper()
-		if _, err := s.DB().Exec("INSERT INTO locks (path, user_id, comment, acquired_at) VALUES (?, ?, '', '2026-11-30T09:00:00Z')",
+		// No call of the store's makes such a lock any more, so the row is
+		// written as that release wrote it, straight into the database.
+		db, err := sql.Open("sqlite", "file:"+filepath.Join(s.Dir(), "willow.db")+"?_pragma=busy_timeout(10000)")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		if _, err := db.Exec("INSERT INTO locks (path, user_id, comment, acquired_at) VALUES (?, ?, '', '2026-11-30T09:00:00Z')",
 			"S/CSR/ADAM/adsl.sas", bob.ID); err != nil {
 			t.Fatal(err)
 		}

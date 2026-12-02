@@ -72,6 +72,12 @@ func TestRestrictedAreaIsCheckedWhereTheChangeIsMade(t *testing.T) {
 	if _, err := f.s.SetProgramLinks(f.alice, prod, ptr(qc), nil); err != nil {
 		t.Fatal(err)
 	}
+	if of, err := f.s.QCOf(qc); err != nil || of != prod {
+		t.Fatalf("the program %s is the QC of: %q, %v", qc, of, err)
+	}
+	if of, err := f.s.QCOf(prod); err != nil || of != "" {
+		t.Fatalf("%s is the QC of %q, %v", prod, of, err)
+	}
 	if err := f.s.CreateArea(f.admin, Area{Path: "S/QC", Kind: "effort", Title: "QC"}); err != nil {
 		t.Fatal(err)
 	}

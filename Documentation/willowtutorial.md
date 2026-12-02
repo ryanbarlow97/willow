@@ -223,7 +223,7 @@ signature and audit entry:
 
 ```
 $ willow verify --data demo-data
-Checked 2 revisions, 3 blobs, 18 audit events, 2 signatures, 1 reviews, 0 two-factor secrets
+Checked 2 revisions, 3 blobs, 18 audit events, 2 signatures, 1 reviews
 Head r2 55a0eeb312..., audit #18 f7ed5673f6...
 All integrity checks passed.
 ```

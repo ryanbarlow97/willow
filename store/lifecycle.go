@@ -66,6 +66,20 @@ type ReviewScope struct {
 
 func (sc ReviewScope) hash() string { return core.HashObject(sc) }
 
+// QCOf returns the path of the program that path is the QC program of, or
+// "" if it is not one.
+func (s *Store) QCOf(path string) (string, error) {
+	if path == "" {
+		return "", nil
+	}
+	var of string
+	err := s.db.QueryRow("SELECT path FROM programs WHERE qc_path = ?", path).Scan(&of)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return of, err
+}
+
 func getProgram(q querier, path string) (*Program, error) {
 	var p Program
 	err := q.QueryRow("SELECT path, role, state, state_rev, validated_rev, qc_path, updated_at FROM programs WHERE path = ?", path).

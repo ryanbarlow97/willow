@@ -280,14 +280,17 @@ never another; deleting the key revokes its tokens. The API accepts bearer token
 An administrator resets a forgotten password with `willow user set-password`, which revokes
 all of the user's tokens and is audited as `user.password_reset`.
 
-The engine also stores what a web front end needs to sign people in: web sessions,
-two-factor secrets, security keys and passkeys, and connected external accounts. `willow`
-serves no web interface and uses none of them; they are there for Grove, the web platform
-built on Willow, which is a separate product and documents its sign-in itself. The one
-part that reaches the `willow` command is the server key that encrypts two-factor secrets,
-kept in a separate file (`secret.key`, or `--secret-key`): once a repository holds such
-secrets, a missing or wrong key stops every command with a message rather than treating
-two-factor as off, and `willow user reset-2fa --all` recovers from a lost one.
+A web sign-in (two-factor codes, security keys, trusted browsers, linked accounts) is not
+the engine's. Grove, the web platform built on Willow, keeps its own in tables of its own
+in the same database, as an extension (`store.Extension`): its changes run in the engine's
+write transactions (`Update`), so they commit with the session they end or the audit event
+that records them, and the engine calls it in the transactions that change a password,
+deactivate a user or set an email address. What stays the engine's is what the limits and
+the audit trail depend on: checking a password, counting every wrong guess, whatever is
+being guessed at (`Attempt`), and issuing and revoking tokens. A repository an extension
+has opened is marked as its own, and `willow` then refuses it rather than change a
+password without the rest. `willow verify` still checks what is the engine's in it, and
+only reads.
 
 ## Working copies (`wlw`)
 

@@ -20,7 +20,7 @@ func TestPasswordPolicy(t *testing.T) {
 	if _, err := f.s.CreateUser(nil, "dana", "Dana Example", "dana@example.org", "dana-river-stones", RoleProgrammer); err != nil {
 		t.Fatalf("a good password was refused: %v", err)
 	}
-	keep, _ := f.s.IssueToken(f.bob, "here", TokenTTLWeb)
+	keep, _ := f.s.IssueToken(f.bob, "here", webTTL)
 	for _, bad := range []string{"bob@example.org", "Bob Example", "Password123", "BobExample"} {
 		if err := f.s.SetPassword(f.bob, pw, bad, keep); err == nil {
 			t.Errorf("SetPassword accepted %q", bad)
@@ -41,8 +41,8 @@ func TestPasswordPolicy(t *testing.T) {
 
 func TestSessions(t *testing.T) {
 	f := setup(t)
-	here, _ := f.s.IssueToken(f.alice, "grove-web", TokenTTLWeb)
-	other, _ := f.s.IssueToken(f.alice, "grove-web", TokenTTLWeb)
+	here, _ := f.s.IssueToken(f.alice, "grove-web", webTTL)
+	other, _ := f.s.IssueToken(f.alice, "grove-web", webTTL)
 	key := newSigner(t)
 	k, _ := f.s.AddSSHKey(f.alice, f.alice, "Laptop", pubLine(key))
 	u, kk, err := f.sshLogin(key, "h", "h")
@@ -50,7 +50,7 @@ func TestSessions(t *testing.T) {
 		t.Fatal(err)
 	}
 	wlw, _, _ := f.s.IssueKeyToken(u, kk, "wlw@laptop")
-	bobs, _ := f.s.IssueToken(f.bob, "grove-web", TokenTTLWeb)
+	bobs, _ := f.s.IssueToken(f.bob, "grove-web", webTTL)
 
 	xs, err := f.s.Sessions(f.alice, here)
 	if err != nil || len(xs) != 3 {

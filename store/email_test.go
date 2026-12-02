@@ -23,10 +23,10 @@ func TestNonASCIIEmailCase(t *testing.T) {
 	if _, err := f.s.CreateUser(nil, "elodie2", "É Two", "ÉLODIE@exemple.fr", pw, RoleProgrammer); err == nil {
 		t.Fatal("case-variant duplicate accepted")
 	}
-	if _, _, err := f.s.RequestEmailChange(f.bob, pw, "Élodie@Exemple.fr"); err == nil {
+	if _, err := f.s.CheckNewEmail(f.bob, "Élodie@Exemple.fr"); err == nil {
 		t.Fatal("email change took another user's address in another case")
 	}
-	if _, _, err := f.s.RequestEmailChange(elodie, pw, "ÉLODIE@exemple.fr"); err == nil {
+	if _, err := f.s.CheckNewEmail(elodie, "ÉLODIE@exemple.fr"); err == nil {
 		t.Fatal("changing to your own address in another case accepted")
 	}
 	if err := f.s.SetEmail(f.admin, "bob", "ÉLODIE@exemple.fr"); err == nil {
@@ -46,18 +46,23 @@ func TestNonASCIIEmailCase(t *testing.T) {
 		t.Fatal("A-label duplicate accepted")
 	}
 
-	// A pending change is checked against the address as it is matched.
-	tok, _, err := f.s.RequestEmailChange(f.carol, pw, "zoë@example.org")
-	if err != nil {
+	// An address confirmed later is checked as it is matched, against the
+	// accounts there are by then.
+	if _, err := f.s.CheckNewEmail(f.carol, "zoë@example.org"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := f.s.CreateUser(nil, "zoe", "Zoë", "ZOË@example.org", pw, RoleProgrammer); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := f.s.ConfirmEmailChange(tok); err == nil {
+	err = f.s.Update(func(t *Tx) error {
+		if err := t.EmailAvailable(f.carol, "zoë@example.org"); err == nil {
+			f.t.Error("an address another account now has in another case is available")
+		}
+		return t.SetEmail(f.carol, "zoë@example.org")
+	})
+	if err == nil {
 		t.Fatal("confirmed an address another account now has in another case")
 	}
-
 }
 
 // A repository from before email keys: its users table has no email_key

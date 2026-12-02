@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"golang.org/x/crypto/ssh"
 
@@ -121,7 +122,7 @@ func TestSignInBodyIsSmall(t *testing.T) {
 	}
 
 	u, _ := s.CreateUser(nil, "alice", "Alice", "alice@example.org", "a-password", store.RoleProgrammer)
-	tok, _ := s.IssueToken(u, "test", store.TokenTTLWeb)
+	tok, _ := s.IssueToken(u, "test", 12*time.Hour)
 	hashes := bytes.Repeat([]byte(`"0000000000000000000000000000000000000000000000000000000000000000",`), 20000) // 1.3 MiB
 	req = httptest.NewRequest("POST", "/blobs/missing", bytes.NewReader(append(append([]byte(`{"hashes":[`), hashes[:len(hashes)-1]...), "]}"...)))
 	req.Header.Set("Content-Type", "application/json")

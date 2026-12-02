@@ -53,18 +53,14 @@ func foldKey(s string) string {
 // (a newer Unicode or IDNA table can change a key). Where two accounts'
 // addresses now have the same key, the oldest account keeps its address
 // and the others lose theirs (and sign in by user name), with an audit
-// event each; nothing is merged. It returns one line per address dropped,
-// for the caller to report.
-func reconcileEmailKeys(db *sql.DB, program string) ([]string, error) {
+// event each; nothing is merged. It works within t, the transaction that
+// then applies the schema, and returns one line per address dropped, for
+// the caller to report.
+func reconcileEmailKeys(t *sql.Tx, program string) ([]string, error) {
 	var n int
-	if err := db.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('users', 'audit')").Scan(&n); err != nil || n < 2 {
+	if err := t.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('users', 'audit')").Scan(&n); err != nil || n < 2 {
 		return nil, err // a new repository: the schema creates the column
 	}
-	t, err := db.Begin()
-	if err != nil {
-		return nil, err
-	}
-	defer t.Rollback()
 	if err := t.QueryRow("SELECT COUNT(*) FROM pragma_table_info('users') WHERE name = 'email_key'").Scan(&n); err != nil {
 		return nil, err
 	}
@@ -140,11 +136,6 @@ func reconcileEmailKeys(db *sql.DB, program string) ([]string, error) {
 		if _, err := t.Exec("UPDATE users SET email_key = ? WHERE id = ?", r.key, r.id); err != nil {
 			return nil, err
 		}
-	}
-	// Commit even when no key changed: the column and index changes above
-	// must stick.
-	if err := t.Commit(); err != nil {
-		return nil, err
 	}
 	return report, nil
 }

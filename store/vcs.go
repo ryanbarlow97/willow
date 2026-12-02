@@ -126,6 +126,9 @@ func (s *Store) PutBlobFrom(u *User, hash string, r io.Reader) error {
 	if err := requireWriter(u); err != nil {
 		return err
 	}
+	if s.readOnly {
+		return errReadOnly // before any of r is read
+	}
 	size, err := s.Blobs.PutFrom(hash, r)
 	if err != nil {
 		return err

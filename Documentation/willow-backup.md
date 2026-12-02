@@ -30,10 +30,7 @@ it where it is with `willow verify --data` _&lt;new-dir&gt;_. Record an anchor w
 [willow-checkpoint(1)](/docs/willow-checkpoint) before you take a backup, and verify the
 restored copy against it.
 
-The secret key that encrypts two-factor secrets (`secret.key`) is not copied. Keep a copy of
-it somewhere else: a backup that holds both the database and the key lets anyone who has it
-read the secrets. A restored repository that has two-factor secrets needs the key beside it
-(or `--secret-key`) before any command will run.
+Nothing else in the data directory is copied.
 
 ## OPTIONS
 
@@ -48,7 +45,7 @@ read the secrets. A restored repository that has two-factor secrets needs the ke
 
 ```
 $ willow backup --data /srv/willow --out /backup/willow-2026-12-02
-Backed up /srv/willow at r12 to /backup/willow-2026-12-02 (18 objects; the secret key is not in it)
+Backed up /srv/willow at r12 to /backup/willow-2026-12-02 (18 objects)
 Check it with 'willow verify --data /backup/willow-2026-12-02'.
 ```
 

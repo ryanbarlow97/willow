@@ -177,21 +177,35 @@ func TestEmailSignInAndAccountChanges(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, _, err := f.s.RequestEmailChange(f.bob, pw, "alice@example.org"); err == nil {
+	if _, err := f.s.CheckNewEmail(f.bob, "alice@example.org"); err == nil {
 		t.Fatal("took another user's email")
 	}
-	if _, _, err := f.s.RequestEmailChange(f.bob, "wrong", "robert@example.org"); err == nil {
-		t.Fatal("email change requested without the password")
+	if _, err := f.s.CheckNewEmail(f.bob, "BOB@example.org"); err == nil {
+		t.Fatal("a change to the address the user has accepted")
 	}
-	tok, _, err := f.s.RequestEmailChange(f.bob, pw, "robert@example.org")
-	if err != nil {
+	if got, err := f.s.CheckNewEmail(f.bob, "  robert@example.org "); err != nil || got != "robert@example.org" {
+		t.Fatalf("CheckNewEmail = %q, %v", got, err)
+	}
+	if err := f.s.SetEmail(f.bob, "bob", "robert@example.org"); code(err) != "forbidden" {
+		t.Fatalf("a programmer set an address without confirming it: %v", err)
+	}
+	if err := f.s.SetEmail(f.admin, "bob", "alice@EXAMPLE.org"); err == nil {
+		t.Fatal("an administrator gave a user another user's address")
+	}
+	if err := f.s.SetEmail(f.admin, "bob", "robert@example.org"); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := f.s.ConfirmEmailChange(tok); err != nil {
+	if err := f.s.SetOwnEmail(f.bob, pw, "rob@example.org"); err == nil {
+		t.Fatal("non-administrator changed their address without confirming it")
+	}
+	if err := f.s.SetOwnEmail(f.admin, "wrong", "root@example.org"); err == nil {
+		t.Fatal("administrator changed their address without the password")
+	}
+	if err := f.s.SetOwnEmail(f.admin, pw, "root@example.org"); err != nil {
 		t.Fatal(err)
 	}
-	keep, _ := f.s.IssueToken(f.bob, "here", TokenTTLWeb)
-	gone, _ := f.s.IssueToken(f.bob, "elsewhere", TokenTTLWeb)
+	keep, _ := f.s.IssueToken(f.bob, "here", webTTL)
+	gone, _ := f.s.IssueToken(f.bob, "elsewhere", webTTL)
 	if err := f.s.SetPassword(f.bob, pw, "short", keep); err == nil {
 		t.Fatal("short password accepted")
 	}
@@ -276,8 +290,8 @@ func TestUpgradeWithSharedEmails(t *testing.T) {
 
 func TestResetPassword(t *testing.T) {
 	f := setup(t)
-	web, err1 := f.s.IssueToken(f.bob, "web", TokenTTLWeb)
-	api, err2 := f.s.IssueToken(f.bob, "api", TokenTTLWeb)
+	web, err1 := f.s.IssueToken(f.bob, "web", webTTL)
+	api, err2 := f.s.IssueToken(f.bob, "api", webTTL)
 	if err1 != nil || err2 != nil {
 		t.Fatal(err1, err2)
 	}
@@ -327,153 +341,5 @@ func TestResetPassword(t *testing.T) {
 	}
 	if strings.Join(who, ",") != "system,admin" && strings.Join(who, ",") != "admin,system" {
 		t.Fatalf("password reset audit events by %v", who)
-	}
-}
-
-// TestEmailChangeNeedsConfirmation: a new address is pending until its link
-// is used. A pending address signs nobody in and blocks nobody; links are
-// single use, expire, and are replaced by a newer request or a cancel.
-func TestEmailChangeNeedsConfirmation(t *testing.T) {
-	f := setup(t)
-	tok, ch, err := f.s.RequestEmailChange(f.alice, pw, "Dana@Example.org")
-	if err != nil || ch.Email != "Dana@Example.org" {
-		t.Fatalf("request: %v %+v", err, ch)
-	}
-	if _, _, err := f.s.RequestEmailChange(f.alice, pw, "ALICE@example.org"); err == nil {
-		t.Fatal("request for the current address accepted")
-	}
-	// Still the old address: the pending one does not sign in, and the old
-	// one still does.
-	if u, _ := f.s.UserByName("alice"); u.Email != "alice@example.org" {
-		t.Fatalf("changed before confirmation: %q", u.Email)
-	}
-	if _, err := f.s.Authenticate("dana@example.org", pw, "192.0.2.1"); err == nil {
-		t.Fatal("pending address signs in")
-	}
-	if _, err := f.s.Authenticate("alice@example.org", pw, "192.0.2.1"); err != nil {
-		t.Fatal(err)
-	}
-	if p, _ := f.s.PendingEmailChange(f.alice); p == nil || p.Email != "Dana@Example.org" {
-		t.Fatalf("pending: %+v", p)
-	}
-	// The pending address is not taken: someone else may still have it.
-	dana, err := f.s.CreateUser(nil, "dana", "Dana Example", "dana@example.org", pw, RoleProgrammer)
-	if err != nil {
-		t.Fatalf("pending address blocked a new account: %v", err)
-	}
-	// ...and then the link no longer works.
-	if _, _, err := f.s.ConfirmEmailChange(tok); err == nil {
-		t.Fatal("confirmed an address another account now has")
-	}
-	if _, _, err := f.s.RequestEmailChange(f.alice, pw, "dana@example.org"); err == nil {
-		t.Fatal("requested an address another account has")
-	}
-
-	// A newer request replaces the older link.
-	old, _, err := f.s.RequestEmailChange(f.alice, pw, "ali@example.org")
-	if err != nil {
-		t.Fatal(err)
-	}
-	tok, _, err = f.s.RequestEmailChange(f.alice, pw, "ali@example.org")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := f.s.EmailChangeForToken(old); err == nil {
-		t.Fatal("replaced link still works")
-	}
-	if u, c, err := f.s.EmailChangeForToken(tok); err != nil || u.Username != "alice" || c.Email != "ali@example.org" {
-		t.Fatalf("link lookup: %v", err)
-	}
-	before, c, err := f.s.ConfirmEmailChange(tok)
-	if err != nil || before.Email != "alice@example.org" || c.Email != "ali@example.org" {
-		t.Fatalf("confirm: %v", err)
-	}
-	if _, _, err := f.s.ConfirmEmailChange(tok); err == nil {
-		t.Fatal("link used twice")
-	}
-	if _, err := f.s.Authenticate("ali@example.org", pw, "192.0.2.1"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.s.Authenticate("alice@example.org", pw, "192.0.2.1"); err == nil {
-		t.Fatal("old address still signs in")
-	}
-	if p, _ := f.s.PendingEmailChange(f.alice); p != nil {
-		t.Fatal("pending change left after confirmation")
-	}
-
-	// Cancelled and expired links do not work.
-	tok, _, _ = f.s.RequestEmailChange(f.bob, pw, "rob@example.org")
-	if err := f.s.CancelEmailChange(f.bob, "", ""); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := f.s.ConfirmEmailChange(tok); err == nil {
-		t.Fatal("cancelled link works")
-	}
-	tok, _, _ = f.s.RequestEmailChange(f.bob, pw, "rob@example.org")
-	f.s.db.Exec("UPDATE email_changes SET expires_at = '2000-01-01T00:00:00.000Z'")
-	if _, _, err := f.s.ConfirmEmailChange(tok); err == nil {
-		t.Fatal("expired link works")
-	}
-	// A deactivated user's link does not work.
-	tok, _, _ = f.s.RequestEmailChange(f.carol, pw, "caz@example.org")
-	f.s.SetUserActive(f.admin, "carol", false)
-	if _, _, err := f.s.ConfirmEmailChange(tok); err == nil {
-		t.Fatal("deactivated user's link works")
-	}
-
-	// Changing the password drops a pending change; so does a failed send,
-	// but only of the request whose link failed.
-	tok, _, _ = f.s.RequestEmailChange(f.bob, pw, "rob@example.org")
-	newer, _, _ := f.s.RequestEmailChange(f.bob, pw, "robert@example.org")
-	if err := f.s.CancelEmailChange(f.bob, tok, "the confirmation email could not be sent"); err != nil {
-		t.Fatal(err)
-	}
-	if p, _ := f.s.PendingEmailChange(f.bob); p == nil || p.Email != "robert@example.org" {
-		t.Fatal("a failed older send cancelled the newer request")
-	}
-	if err := f.s.SetPassword(f.bob, pw, "another password", ""); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := f.s.ConfirmEmailChange(newer); err == nil {
-		t.Fatal("pending change survived a password change")
-	}
-	tok, _, _ = f.s.RequestEmailChange(f.bob, "another password", "rob@example.org")
-	if err := f.s.ResetPassword(f.admin, "bob", "a reset password"); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := f.s.ConfirmEmailChange(tok); err == nil {
-		t.Fatal("pending change survived a password reset")
-	}
-
-	// Only administrators change an address without a link, and doing so
-	// drops a pending change.
-	if err := f.s.SetOwnEmail(dana, pw, "d@example.org"); err == nil {
-		t.Fatal("non-administrator changed their address without confirming it")
-	}
-	tok, _, _ = f.s.RequestEmailChange(f.vic, pw, "victor@example.org")
-	if err := f.s.SetEmail(f.admin, "vic", "v@example.org"); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := f.s.ConfirmEmailChange(tok); err == nil {
-		t.Fatal("pending change survived an administrator's change")
-	}
-	if err := f.s.SetOwnEmail(f.admin, "wrong", "root@example.org"); err == nil {
-		t.Fatal("administrator changed their address without the password")
-	}
-	if err := f.s.SetOwnEmail(f.admin, pw, "root@example.org"); err != nil {
-		t.Fatal(err)
-	}
-
-	// Each step is audited.
-	evs, _ := f.s.Audit(AuditQuery{Limit: 1000})
-	n := map[string]int{}
-	for _, e := range evs {
-		n[e.Action]++
-	}
-	if n["user.email_request"] != 10 || n["user.email_confirm"] != 1 || n["user.email_cancel"] != 3 || n["user.email"] != 2 {
-		t.Fatalf("audit: %v", n)
-	}
-	if rep, _ := f.s.Verify(nil); len(rep.Problems) > 0 {
-		t.Fatal(rep.Problems)
 	}
 }

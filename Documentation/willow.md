@@ -24,10 +24,7 @@ A repository is a directory holding `willow.db` (SQLite metadata, changesets, lo
 signatures, outputs and the audit trail) and `objects/` (content-addressed file contents).
 Back them up with [willow-backup(1)](/docs/willow-backup), which copies both as they are at
 one moment, also while the server runs; a copy of the files of a running server can be
-missing its newest revisions. Willow's secret key, which encrypts two-factor secrets
-([willowaccess(7)](/docs/willowaccess)), is in `secret.key` there unless `--secret-key` names
-another file. Back it up separately, leaving it out of the repository's backups: a backup
-that holds both the database and the key lets anyone who has it read the secrets.
+missing its newest revisions.
 
 Commands other than `init` refuse to run on a directory without a repository, so a mistyped
 `--data` can never create an empty one.
@@ -64,34 +61,23 @@ terminal.
 
 Grove is a web platform built on Willow, and a separate product: it adds a web interface to
 the same repository. Its command, `grove`, accepts every command above except `serve` as
-`grove <command>` and runs the same code, so `grove init` and `willow init` do the same
-thing. Its own `grove serve` serves the same API and reference with the web interface beside
-them. Nothing on these pages needs Grove.
+`grove <command>` and runs the same code. Its own `grove serve` serves the same API and
+reference with the web interface beside them. Nothing on these pages needs Grove.
+
+Grove keeps its web sign-in in the repository, in tables of its own. A repository Grove has
+used is run with `grove` from then on: `willow` refuses it and says so. Only
+[willow-verify(1)](/docs/willow-verify) still works on it, as it only reads.
 
 ## OPTIONS
 
 `--data` _&lt;dir&gt;_
 :   The repository directory. Defaults to `./data`.
 
-`--secret-key` _&lt;file&gt;_
-:   The secret key file, for every command. Defaults to `secret.key` in the data directory.
-    If it does not exist and nothing is encrypted yet, it is made: 32 random bytes,
-    base64-encoded on one line. On Unix it is made readable only by its owner, and Willow
-    refuses a key file that other users can read (`chmod 600` or `400` it). On Windows, file
-    modes do not apply: restrict the folder that holds the key with its access list before
-    Willow makes it. To keep the key apart from the data, make it with
-    `willow init --secret-key` (or move it there and pass the option from then on).
-
 `--version`
 :   Print the version and exit.
 
 `--help`
 :   Print a summary of the commands and exit.
-
-## ENVIRONMENT
-
-`WILLOW_SECRET_KEY_FILE`
-:   The secret key file, when `--secret-key` is not given.
 
 ## SEE ALSO
 

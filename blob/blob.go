@@ -19,13 +19,31 @@ import (
 	"github.com/ryanbarlow97/willow/core"
 )
 
-type Store struct{ root string }
+type Store struct {
+	root     string
+	readOnly bool
+}
+
+// ErrReadOnly refuses to store an object in a store opened with
+// OpenReadOnly.
+var ErrReadOnly = errors.New("blob: the object store is open only to be read")
 
 func Open(root string) (*Store, error) {
 	if err := os.MkdirAll(root, 0o700); err != nil {
 		return nil, err
 	}
 	return &Store{root: root}, nil
+}
+
+// OpenReadOnly opens the object store in root, which must be there, to read
+// and verify its objects: it stores none.
+func OpenReadOnly(root string) (*Store, error) {
+	if st, err := os.Stat(root); err != nil {
+		return nil, err
+	} else if !st.IsDir() {
+		return nil, fmt.Errorf("%s is not a directory", root)
+	}
+	return &Store{root: root, readOnly: true}, nil
 }
 
 func (s *Store) path(h string) string { return filepath.Join(s.root, h[:2], h[2:4], h) }
@@ -42,6 +60,9 @@ func (s *Store) Has(h string) bool {
 // entry are flushed to stable storage before Put returns, so a database commit
 // that references the hash can never outlive the content after a crash.
 func (s *Store) Put(data []byte) (string, error) {
+	if s.readOnly {
+		return "", ErrReadOnly
+	}
 	h := core.HashBytes(data)
 	if s.Has(h) && s.Verify(h) == nil {
 		// Another writer may still be flushing this object's directories.
@@ -61,6 +82,9 @@ func (s *Store) Put(data []byte) (string, error) {
 // compressor into a temporary file, which becomes the object only if they
 // hash to want. It is as durable as Put.
 func (s *Store) PutFrom(want string, r io.Reader) (int64, error) {
+	if s.readOnly {
+		return 0, ErrReadOnly
+	}
 	if !core.IsHash(want) {
 		return 0, core.BadRequest("invalid object id %q", want)
 	}

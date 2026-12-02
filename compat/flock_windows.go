@@ -1,6 +1,6 @@
 //go:build windows
 
-package client
+package compat
 
 import (
 	"errors"
@@ -9,7 +9,10 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func tryLock(f *os.File, exclusive bool) error {
+// TryLock takes an operating system lock on f without waiting: a shared
+// one, or an exclusive one. The system releases it when f is closed or the
+// process exits, so a killed command leaves no stale lock.
+func TryLock(f *os.File, exclusive bool) error {
 	var ol windows.Overlapped
 	flags := uint32(windows.LOCKFILE_FAIL_IMMEDIATELY)
 	if exclusive {
@@ -20,9 +23,9 @@ func tryLock(f *os.File, exclusive bool) error {
 	case err == nil:
 		return nil
 	case errors.Is(err, windows.ERROR_LOCK_VIOLATION), errors.Is(err, windows.ERROR_IO_PENDING):
-		return errLockBusy
+		return ErrLockBusy
 	case errors.Is(err, windows.ERROR_NOT_SUPPORTED), errors.Is(err, windows.ERROR_INVALID_FUNCTION):
-		return errLockUnsupported
+		return ErrLockUnsupported
 	}
 	return err
 }

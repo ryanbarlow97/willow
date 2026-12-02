@@ -51,10 +51,10 @@ needs a very good reason, and is discussed in an issue first.
 
  - No cgo. Every program must cross compile from any platform to
    Windows, Linux and macOS, on amd64 and arm64; CI builds them all.
-   Code that differs by operating system goes in `_unix.go`,
-   `_windows.go` and `_other.go` files with the same functions, as
-   `internal/client/wclock_*.go` does, not behind `runtime.GOOS`
-   checks scattered through the logic.
+   Code that differs by operating system goes in the `compat`
+   package, in `_unix.go`, `_windows.go` and `_other.go` files with
+   the same functions, as `compat/flock_*.go` does, not behind
+   `runtime.GOOS` checks scattered through the logic.
 
  - Think twice before adding a dependency. The standard library is
    preferred, then `golang.org/x`; anything else needs a reason in the
@@ -64,10 +64,15 @@ needs a very good reason, and is discussed in an issue first.
    `core` (hashing, path rules, errors), `blob` (the object store),
    `diff`, `sshauth`, `store` (the repository engine), `api` (the JSON
    API, server and request types), `admin` (the `willow` command),
-   `internal/client` (working copies and the API client) and
-   `Documentation` (the reference and its renderer). Dependencies run
-   one way: `store` does not import `api`, and nothing imports a
-   `cmd`.
+   `builtin` (the `wlw` command), `client` (working copies and the
+   API client), `compat` (what each operating system does its own
+   way) and `Documentation` (the reference and its renderer).
+   Dependencies run one way: `store` does not import `api`, and
+   nothing imports a `cmd`.
+
+ - Each `wlw` command is the file in `builtin` named after it, as its
+   page is: `wlw commit` is `builtin/commit.go` and
+   `Documentation/wlw-commit.md`. `cmd/wlw` only starts it.
 
  - `store`, `api`, `core`, `diff`, `sshauth`, `admin` and
    `Documentation` are imported by other programs built on Willow.
@@ -95,6 +100,10 @@ needs a very good reason, and is discussed in an issue first.
    `t.TempDir()` and real HTTP servers from `net/http/httptest`, not
    mocks of the store. A test that depends on timing, the network or
    the order of a map is a bug.
+
+ - The test of a package is beside it. A test that runs a program as
+   its user does, and checks what it prints and how it exits, is in
+   `t`.
 
 ## Paths, files and platforms
 

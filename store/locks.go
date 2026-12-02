@@ -244,7 +244,7 @@ func (s *Store) Locks(prefix string) ([]Lock, error) {
 	if err != nil {
 		return nil, err
 	}
-	frag, args := likePrefix("l.path", p)
+	frag, args := underPrefix("l.path", p)
 	rows, err := s.db.Query(`SELECT l.path, u.username, u.full_name, l.comment, l.acquired_at
 		FROM locks l JOIN users u ON u.id = l.user_id WHERE `+frag+` ORDER BY l.path`, args...)
 	if err != nil {

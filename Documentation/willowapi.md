@@ -28,7 +28,8 @@ bearer tokens only and ignores cookies, so it needs no CSRF protection.
 Errors are `{"error": "<code>", "message": "<text>"}` with these codes and statuses:
 `bad_request` 400, `unauthorized` 401, `auth_required` 401 (the token is missing, invalid or
 expired: sign in again), `unknown_key` 401 (the SSH key is not registered), `forbidden` 403,
-`not_found` 404, `out_of_date` 409, `invalid_state` 409, `gone` 410, `locked` 423,
+`not_found` 404, `out_of_date` 409, `invalid_state` 409, `gone` 410, `too_large` 413 (a JSON
+body over 16 MiB, or over 64 KiB for a request that needs no token), `locked` 423,
 `rate_limited` 429 (too many failed sign-ins from this client address or its IPv6 /48 network: wait 15 minutes; or, from
 `POST /auth/challenge`, too many sign-ins in progress from its network: wait a minute or two),
 `busy` 503 (too many sign-ins in progress on the server: wait a minute). Retry a

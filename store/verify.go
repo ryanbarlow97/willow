@@ -39,7 +39,7 @@ func (r *VerifyReport) fail(f string, a ...any) {
 }
 
 // Verify re-checks every integrity property Willow relies on, reading one
-// consistent snapshot (writers wait while it runs):
+// consistent snapshot (work goes on while it runs, and is not in it):
 //   - the changeset chain and every referenced blob;
 //   - the audit chain;
 //   - every signature: its hash, its scope hash, that its path/rev/blob
@@ -61,7 +61,7 @@ func (r *VerifyReport) fail(f string, a ...any) {
 // If anchors are given, both chains must still contain them.
 func (s *Store) Verify(anchors []Anchor) (*VerifyReport, error) {
 	r := &VerifyReport{Problems: []string{}}
-	err := s.tx(func(t *sql.Tx) error { return s.verify(t, anchors, r) })
+	err := s.snapshot(func(t *sql.Tx) error { return s.verify(t, anchors, r) })
 	return r, err
 }
 

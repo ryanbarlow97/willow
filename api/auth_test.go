@@ -67,3 +67,68 @@ func TestRelayedSignInRefused(t *testing.T) {
 		t.Fatalf("remote caller with a loopback Host: %d", code)
 	}
 }
+
+// endless is a request body that never ends, and counts what is read of it.
+type endless struct{ read int }
+
+func (e *endless) Read(p []byte) (int, error) {
+	for i := range p {
+		p[i] = ' '
+	}
+	e.read += len(p)
+	return len(p), nil
+}
+
+// TestSignInBodyIsSmall: a sign-in is read before the server knows or counts
+// who is asking, so it must not read megabytes on anyone's say-so. A request
+// with a token may be as large as a commit of many files.
+func TestSignInBodyIsSmall(t *testing.T) {
+	s, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	h := (&Server{Store: s}).Handler()
+	body := &endless{}
+	req := httptest.NewRequest("POST", "/auth/ssh", body)
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("an endless sign-in body answered %d: %s", w.Code, w.Body)
+	}
+	if body.read > 128<<10 {
+		t.Fatalf("read %d bytes of a sign-in request before refusing it", body.read)
+	}
+	// The limit is on the whole body, also when it begins with a request
+	// that is complete, and on the route whose body says nothing.
+	padded := append([]byte(`{}`), bytes.Repeat([]byte(" "), 65<<10)...)
+	for _, route := range []string{"/auth/ssh", "/auth/challenge"} {
+		req := httptest.NewRequest("POST", route, bytes.NewReader(padded))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != http.StatusRequestEntityTooLarge {
+			t.Errorf("POST %s with a padded body answered %d: %s", route, w.Code, w.Body)
+		}
+	}
+	for _, small := range []string{"", "{}"} {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest("POST", "/auth/challenge", bytes.NewReader([]byte(small))))
+		if w.Code != http.StatusOK {
+			t.Errorf("a challenge asked for with the body %q answered %d: %s", small, w.Code, w.Body)
+		}
+	}
+
+	u, _ := s.CreateUser(nil, "alice", "Alice", "alice@example.org", "a-password", store.RoleProgrammer)
+	tok, _ := s.IssueToken(u, "test", store.TokenTTLWeb)
+	hashes := bytes.Repeat([]byte(`"0000000000000000000000000000000000000000000000000000000000000000",`), 20000) // 1.3 MiB
+	req = httptest.NewRequest("POST", "/blobs/missing", bytes.NewReader(append(append([]byte(`{"hashes":[`), hashes[:len(hashes)-1]...), "]}"...)))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+tok)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("a large request with a token answered %d: %s", w.Code, w.Body)
+	}
+}

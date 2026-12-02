@@ -1,11 +1,14 @@
 package store
 
 import (
+	"database/sql"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/ryanbarlow97/willow/core"
@@ -991,5 +994,136 @@ func TestVerifyNoticesRevisionsCutOff(t *testing.T) {
 	}
 	if got := strings.Join(rep.Problems, "\n"); !strings.Contains(got, "audit trail records r2, which is missing from the changeset chain") {
 		t.Errorf("verify passed a repository with its newest revision cut off:\n%s", got)
+	}
+}
+
+// TestVerifyHoldsUpNoWriter: verification reads a snapshot. A commit made
+// while it runs goes through at once, and is not in what it reads.
+func TestVerifyHoldsUpNoWriter(t *testing.T) {
+	f := setup(t)
+	f.mustWrite(f.alice, "S/a.sas", "one\n")
+	err := f.s.snapshot(func(snap *sql.Tx) error {
+		var before int64
+		if err := snap.QueryRow("SELECT COUNT(*) FROM changesets").Scan(&before); err != nil {
+			return err
+		}
+		// Under the write lock that verification used to hold, this
+		// commit would wait for it for ever.
+		f.mustWrite(f.alice, "S/b.sas", "two\n")
+		var after int64
+		if err := snap.QueryRow("SELECT COUNT(*) FROM changesets").Scan(&after); err != nil {
+			return err
+		}
+		if before != 1 || after != 1 {
+			t.Errorf("the snapshot saw %d revisions, then %d; want 1 both times", before, after)
+		}
+		if _, err := snap.Exec("DELETE FROM changesets"); err == nil {
+			t.Error("the snapshot could write")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.head() != 2 {
+		t.Fatalf("head is r%d, want r2", f.head())
+	}
+	f.verifyClean()
+}
+
+// TestUploadsDoNotStarveCommits: a commit checks, inside its transaction,
+// that the committer may use the content it names. While many uploads wait
+// for the database, that check must not wait for a connection they hold;
+// before it read through its own transaction, commits stalled until the
+// uploads timed out, and the uploads failed.
+func TestUploadsDoNotStarveCommits(t *testing.T) {
+	f := setup(t)
+	var wg sync.WaitGroup
+	errs := make(chan error, 1000)
+	for w := 0; w < 16; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 15; i++ {
+				if _, err := f.s.PutContent(f.bob, []byte(fmt.Sprintf("upload %d of worker %d\n", i, w))); err != nil {
+					errs <- fmt.Errorf("upload: %w", err)
+				}
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 15; i++ {
+			if _, err := f.write(f.alice, fmt.Sprintf("S/p%02d.sas", i), fmt.Sprintf("program %d\n", i)); err != nil {
+				errs <- fmt.Errorf("commit: %w", err)
+			}
+		}
+	}()
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+	if f.head() != 15 {
+		t.Fatalf("head is r%d, want r15", f.head())
+	}
+}
+
+// TestListingIsExactAboutLetterCase: a directory renamed from Dir to dir is
+// two names in history. Reading either at a revision must give the files it
+// had then under that name, not those of the other.
+func TestListingIsExactAboutLetterCase(t *testing.T) {
+	f := setup(t)
+	f.mustWrite(f.alice, "S/Dir/a.sas", "a\n")
+	f.mustWrite(f.alice, "S/x_y/b.sas", "b\n")
+	f.mustWrite(f.alice, "S/xzy/c.sas", "c\n") // "_" matched any character
+	f.lock(f.alice, "S/Dir/a.sas")
+	before := f.head()
+	e, _ := f.s.Stat("S/Dir/a.sas", 0)
+	if _, err := f.s.Commit(f.alice, CommitRequest{Message: "rename", Changes: []ChangeRequest{
+		{Path: "S/dir/a.sas", Op: "move", From: "S/Dir/a.sas", Blob: e.Blob, BaseBlob: e.Blob, BaseRev: before}}}); err != nil {
+		t.Fatal(err)
+	}
+	paths := func(prefix string, rev int64) string {
+		t.Helper()
+		_, es, err := f.s.Tree(prefix, rev)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ps []string
+		for _, e := range es {
+			ps = append(ps, e.Path)
+		}
+		return strings.Join(ps, " ")
+	}
+	for _, c := range []struct {
+		prefix string
+		rev    int64
+		want   string
+	}{
+		{"S/dir", before, ""},
+		{"S/Dir", before, "S/Dir/a.sas"},
+		{"S/dir", 0, "S/dir/a.sas"},
+		{"S/Dir", 0, ""},
+		{"S/x_y", 0, "S/x_y/b.sas"},
+		{"S", 0, "S/dir/a.sas S/x_y/b.sas S/xzy/c.sas"},
+		{"", before, "S/Dir/a.sas S/x_y/b.sas S/xzy/c.sas"},
+	} {
+		if got := paths(c.prefix, c.rev); got != c.want {
+			t.Errorf("Tree(%q, r%d) = %q, want %q", c.prefix, c.rev, got, c.want)
+		}
+	}
+	if l, err := f.s.List("S", 0); err != nil || strings.Join(l.Dirs, " ") != "dir x_y xzy" {
+		t.Errorf("List(S) = %+v, %v", l, err)
+	}
+	if _, err := f.s.List("S/Dir", 0); code(err) != "not_found" {
+		t.Errorf("List of the old name at head: %v", err)
+	}
+	if ls, err := f.s.Locks("S/dir"); err != nil || len(ls) != 1 {
+		t.Errorf("locks under the new name: %+v, %v", ls, err)
+	}
+	if ls, _ := f.s.Locks("S/DIR"); len(ls) != 0 {
+		t.Errorf("locks under another spelling: %+v", ls)
 	}
 }

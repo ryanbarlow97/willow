@@ -306,14 +306,19 @@ func OutputPaths(o *Output) []string {
 // canAttach reports whether u may reference content h in a commit or output:
 // either u uploaded those bytes (proving possession) or u can already read a
 // path that holds them. Knowing a hash alone is never enough.
-func (s *Store) canAttach(u *User, h string) bool {
+//
+// It reads through q. A write transaction passes itself: while it holds the
+// database's write lock, every other connection of the pool may be an upload
+// waiting for that lock, and a query that asked the pool for one would wait
+// for them as they wait for it.
+func (s *Store) canAttach(q querier, u *User, h string) bool {
 	var ok bool
-	s.db.QueryRow("SELECT EXISTS(SELECT 1 FROM blob_uploads WHERE hash = ? AND user_id = ?)", h, u.ID).Scan(&ok)
+	q.QueryRow("SELECT EXISTS(SELECT 1 FROM blob_uploads WHERE hash = ? AND user_id = ?)", h, u.ID).Scan(&ok)
 	if ok {
 		return true
 	}
-	a, err := s.Access(u)
-	return err == nil && s.CanReadBlob(a, h)
+	a, err := loadAccess(q, u)
+	return err == nil && canReadBlob(q, a, h)
 }
 
 // Require returns a not-found error for inaccessible paths, so restricted
@@ -326,11 +331,13 @@ func (a *Access) Require(path string) error {
 }
 
 // CanReadBlob reports whether some readable path or output log references h.
-func (s *Store) CanReadBlob(a *Access, h string) bool {
+func (s *Store) CanReadBlob(a *Access, h string) bool { return canReadBlob(s.db, a, h) }
+
+func canReadBlob(q querier, a *Access, h string) bool {
 	if a.user.IsAdmin {
 		return true
 	}
-	rows, err := s.db.Query(`SELECT path FROM file_changes WHERE blob = ?`, h)
+	rows, err := q.Query(`SELECT path FROM file_changes WHERE blob = ?`, h)
 	if err != nil {
 		return false
 	}
@@ -344,7 +351,7 @@ func (s *Store) CanReadBlob(a *Access, h string) bool {
 	}
 	rows.Close()
 	// A run log is readable only by those who can see its whole output record.
-	outs, err := s.queryOutputsRaw(outputSelect+" WHERE o.log_blob = ?", h)
+	outs, err := queryOutputsRaw(q, outputSelect+" WHERE o.log_blob = ?", h)
 	if err != nil {
 		return false
 	}

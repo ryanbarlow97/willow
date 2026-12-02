@@ -41,6 +41,12 @@ sign-ins in progress, are limited per client rather than for everyone at once
 
 Willow logs each request with its method, path and the time it took.
 
+To stop the server, interrupt it or send it SIGTERM, as a service manager does. It stops
+accepting connections and finishes the requests in progress, for up to 30 seconds, so a
+commit under way is completed and answered. A connection that sends nothing is closed: one
+that has not sent its request headers within 10 seconds, a request that takes more than
+5 minutes to arrive, and an idle connection after 2 minutes.
+
 ## OPTIONS
 
 `--addr` _&lt;host:port&gt;_

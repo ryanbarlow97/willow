@@ -277,6 +277,9 @@ func TestUpgradeToVersion2Changesets(t *testing.T) {
 		"ALTER TABLE file_changes DROP COLUMN from_path",
 		"ALTER TABLE file_changes DROP COLUMN from_rev",
 		"ALTER TABLE changesets DROP COLUMN v",
+		// nor was the folded form of a name kept
+		"DROP INDEX file_changes_fold",
+		"ALTER TABLE file_changes DROP COLUMN fold",
 	} {
 		if _, err := s.db.Exec(q); err != nil {
 			t.Fatalf("%s: %v", q, err)

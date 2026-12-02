@@ -8,6 +8,7 @@ import (
 	"cmp"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -93,15 +94,42 @@ func WriteError(w http.ResponseWriter, err error) {
 	WriteJSON(w, 500, &core.Error{Code: "internal", Message: "internal server error"})
 }
 
-func decode(r *http.Request, v any) error {
+// The most a JSON request body may hold. A request from a signed-in user can
+// be large: a commit names every file it changes. A request that needs no
+// token is read before anyone is known or counted, so it gets only what a
+// sign-in needs, a public key and a signature of a few kilobytes.
+const (
+	maxBody     = 16 << 20
+	maxAnonBody = 64 << 10
+)
+
+func decode(r *http.Request, v any) error { return decodeLimit(r, v, maxBody) }
+
+func decodeLimit(r *http.Request, v any, limit int64) error {
 	if ct := r.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
 		return core.BadRequest("request body must be application/json")
 	}
-	dec := json.NewDecoder(io.LimitReader(r.Body, 16<<20))
-	if err := dec.Decode(v); err != nil {
+	body, err := readBody(r, limit)
+	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal(body, v); err != nil {
 		return core.BadRequest("invalid JSON body: %v", err)
 	}
 	return nil
+}
+
+// readBody reads the whole request body, which may hold limit bytes at most.
+func readBody(r *http.Request, limit int64) ([]byte, error) {
+	body, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
+	if err != nil {
+		return nil, core.BadRequest("reading the request body: %v", err)
+	}
+	if int64(len(body)) > limit {
+		return nil, &core.Error{Code: "too_large", Status: http.StatusRequestEntityTooLarge,
+			Message: fmt.Sprintf("request body is larger than %d KiB", limit>>10)}
+	}
+	return body, nil
 }
 
 func qInt(r *http.Request, k string) int64 {
@@ -200,6 +228,11 @@ type ChallengeResponse struct {
 }
 
 func (s *Server) challenge(w http.ResponseWriter, r *http.Request) {
+	// The body says nothing, but it is no way round the limit either.
+	if _, err := readBody(r, maxAnonBody); err != nil {
+		WriteError(w, err)
+		return
+	}
 	c, err := s.Store.NewChallenge(ClientKey(r, s.TrustedProxies))
 	if err != nil {
 		WriteError(w, err)
@@ -248,7 +281,7 @@ type LoginResponse struct {
 
 func (s *Server) sshLogin(w http.ResponseWriter, r *http.Request) {
 	var req SSHLoginRequest
-	if err := decode(r, &req); err != nil {
+	if err := decodeLimit(r, &req, maxAnonBody); err != nil {
 		WriteError(w, err)
 		return
 	}

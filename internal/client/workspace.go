@@ -1133,6 +1133,14 @@ func (w *Workspace) Update(target int64) (res *UpdateResult, err error) {
 			continue
 		}
 		m, tracked := w.Files[local]
+		if tracked && (m.Blob != e.Blob || m.Exec != e.Exec) && contains(w.Pending.Remove, local) {
+			// You scheduled a delete, but the server has a newer version:
+			// deleting it now would discard a change you have not seen.
+			if err := conflict(local, "modify", &e); err != nil {
+				return nil, err
+			}
+			continue
+		}
 		if tracked && m.Blob == e.Blob {
 			if m.Exec != e.Exec {
 				// Only the executable flag changed on the server: follow it,
@@ -1150,22 +1158,29 @@ func (w *Workspace) Update(target int64) (res *UpdateResult, err error) {
 			w.Files[local] = m
 			continue
 		}
-		if tracked && contains(w.Pending.Remove, local) {
-			// You scheduled a delete, but the server has a newer version:
-			// deleting it now would discard a change you have not seen.
-			if err := conflict(local, "modify", &e); err != nil {
-				return nil, err
+		state := func() (exists, modified bool, hash string, err error) {
+			exists, modified, hash, err = w.localState(local, m, true)
+			if exists && hash == e.Blob {
+				modified = false // already identical to the server version
+			} else if !tracked && exists {
+				modified = true
 			}
-			continue
+			return
 		}
-		exists, modified, hash, err := w.localState(local, m, true)
+		exists, modified, hash, err := state()
 		if err != nil {
 			return nil, err
 		}
-		if exists && hash == e.Blob {
-			modified = false // already identical to the server version
-		} else if !tracked && exists {
-			modified = true
+		var data []byte
+		if !(exists && modified) && (!exists || hash != e.Blob) {
+			if data, err = w.Remote.Blob(w.Cache, e.Blob); err != nil {
+				return nil, err
+			}
+			// The download took time. A file saved here meanwhile is a
+			// local change like any other, so look at it again.
+			if exists, modified, hash, err = state(); err != nil {
+				return nil, err
+			}
 		}
 		if exists && modified {
 			if err := conflict(local, map[bool]string{true: "modify", false: "add"}[tracked], &e); err != nil {
@@ -1177,10 +1192,6 @@ func (w *Workspace) Update(target int64) (res *UpdateResult, err error) {
 		// local change against the new base.
 		var yourFlag *bool
 		if !exists || hash != e.Blob {
-			data, err := w.Remote.Blob(w.Cache, e.Blob)
-			if err != nil {
-				return nil, err
-			}
 			if err := w.writeFile(local, data, mine[local], e.Exec); err != nil {
 				return nil, err
 			}
@@ -1555,9 +1566,14 @@ func (w *Workspace) Remove(locals []string, force bool) error {
 			return fmt.Errorf("%s is not tracked", l)
 		}
 		// Never delete through a linked directory, even with --force: it
-		// could be another file entirely.
-		if _, err := w.lstat(l); errors.Is(err, errLinkedParent) {
+		// could be another file entirely. A directory that has taken the
+		// file's place is not the file either.
+		st, err := w.lstat(l)
+		if errors.Is(err, errLinkedParent) {
 			return w.regularFile(l)
+		}
+		if err == nil && st.IsDir() {
+			return fmt.Errorf("%s is now a directory; move it away, then 'wlw rm %s' schedules the file's deletion", l, l)
 		}
 		if force {
 			continue
@@ -1575,15 +1591,19 @@ func (w *Workspace) Remove(locals []string, force bool) error {
 		return fmt.Errorf("%s %s local changes that would be lost; commit or revert them, or use --force to delete anyway",
 			strings.Join(dirty, ", "), map[bool]string{true: "has", false: "have"}[len(dirty) == 1])
 	}
+	var failed error
 	for _, l := range locals {
-		delete(w.Pending.Exec, l)
 		if contains(w.Pending.Add, l) {
+			delete(w.Pending.Exec, l)
 			w.Pending.Add = remove(w.Pending.Add, l)
 			continue
 		}
-		if err := w.removeFile(l); err != nil {
-			return err
+		if failed = w.removeFile(l); failed != nil {
+			// The files deleted before this one are saved as scheduled
+			// deletions, or 'wlw status' would show them as missing.
+			break
 		}
+		delete(w.Pending.Exec, l)
 		if from, moved := w.Pending.Moves[l]; moved {
 			// Deleting a renamed file deletes the file it was renamed from.
 			delete(w.Pending.Moves, l)
@@ -1595,7 +1615,7 @@ func (w *Workspace) Remove(locals []string, force bool) error {
 			w.Pending.Remove = append(w.Pending.Remove, l)
 		}
 	}
-	return w.Save()
+	return errors.Join(failed, w.Save())
 }
 
 // renameObstructed reports what stops the rename of from to l being undone:
@@ -1952,9 +1972,28 @@ func (w *Workspace) Unlock(locals []string, force bool, reason string) error {
 	}
 	req := store.LockRequest{Force: force, Reason: reason}
 	locals = slices.Clone(locals)
+	var held map[string]bool
 	for i, l := range locals {
 		locals[i] = w.spelling(l)
-		req.Paths = append(req.Paths, w.RepoPath(w.serverName(locals[i])))
+		rp := w.RepoPath(w.serverName(locals[i]))
+		if locals[i] != l {
+			// Willow 0.1.0 locked the name as it was typed. Such a lock is
+			// released under that name, when the tracked name has none.
+			if held == nil {
+				var ls []store.Lock
+				if err := w.Remote.Get("/locks", Q("path", w.Cfg.Root), &ls); err != nil {
+					return err
+				}
+				held = map[string]bool{}
+				for _, k := range ls {
+					held[k.Path] = true
+				}
+			}
+			if typed := w.RepoPath(l); held[typed] && !held[rp] {
+				rp = typed
+			}
+		}
+		req.Paths = append(req.Paths, rp)
 	}
 	if err := w.Remote.Post("/locks/release", req, nil); err != nil {
 		return err
@@ -2079,6 +2118,9 @@ func (w *Workspace) Move(from, to string) error {
 	}
 	if err := w.regularFile(from); err != nil {
 		return err
+	}
+	if _, err := w.lstat(to); errors.Is(err, errLinkedParent) {
+		return w.regularFile(to)
 	}
 	abs := w.Abs(to)
 	if err := w.confined(abs); err != nil {

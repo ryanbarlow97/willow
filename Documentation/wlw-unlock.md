@@ -25,6 +25,10 @@ keeps them as a conflict if the file has changed.
 
 You can also release a lock with [wlw-commit(1)](/docs/wlw-commit) `--release`.
 
+Willow 0.1.0 locked a name as it was typed. A lock it left under another spelling of a file's
+name (`ADAM/adsl.sas` for `adam/adsl.sas`) is released by typing that spelling. If the file's
+own name is locked as well, that lock goes first.
+
 ## OPTIONS
 
 `--force`

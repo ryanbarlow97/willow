@@ -16,7 +16,7 @@ wlw mv <path> <new-path>
 
 Renames a tracked file in the working copy and schedules the rename for the next
 [wlw-commit(1)](/docs/wlw-commit). The new name can be in another directory, which is
-created if needed. [wlw-status(1)](/docs/wlw-status) shows the file as `R`, with the name it
+created if needed; a directory that is a symbolic link is refused. [wlw-status(1)](/docs/wlw-status) shows the file as `R`, with the name it
 had; you can edit it before you commit, and the commit records both.
 
 As with `svn move`, the server records the rename explicitly: the new path is added as a copy

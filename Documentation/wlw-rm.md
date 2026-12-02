@@ -22,7 +22,8 @@ Like `git rm` and `svn delete`, it refuses to delete a file with uncommitted cha
 of the keyboard cannot throw away work that exists nowhere else. It checks every path first and
 deletes nothing if any of them would lose changes. Commit or revert the changes first, or pass
 `--force` to delete the files anyway. A file in conflict is never removed this way: settle it
-with [wlw-resolve(1)](/docs/wlw-resolve) first.
+with [wlw-resolve(1)](/docs/wlw-resolve) first. A name that is now a directory is refused, with
+`--force` too.
 
 Committing a deletion requires the lock, like any change to an existing file. Deleting a
 controlled program retires it from the QC lifecycle and supersedes any open review.

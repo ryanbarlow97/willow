@@ -36,6 +36,10 @@ what is committed meanwhile is not in the snapshot):
 Prints the head revision and audit position, every problem found, and exits non-zero if
 there are any.
 
+A repository that a server built on Willow runs ([willow(1)](/docs/willow)) is verified too.
+`willow verify` only reads it, checks everything above, and says that what the server keeps
+there of its own was not checked; that server's own `verify` checks that as well.
+
 Both chains are self-consistent, so restoring an entire older copy of the database would
 still verify. To detect that, record anchors outside the server with
 [willow-checkpoint(1)](/docs/willow-checkpoint) and pass them with `--anchor`: verification then

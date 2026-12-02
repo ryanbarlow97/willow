@@ -317,7 +317,7 @@ func TestRunWith(t *testing.T) {
 	}
 	// The repository is Grove's now: willow's own commands refuse it.
 	stdin = bufio.NewReader(strings.NewReader("another password\n"))
-	for _, cmd := range [][]string{{"verify"}, {"user", "set-password", "--username", "root"}, {"backup", "--out", filepath.Join(t.TempDir(), "copy")}} {
+	for _, cmd := range [][]string{{"checkpoint"}, {"user", "set-password", "--username", "root"}, {"backup", "--out", filepath.Join(t.TempDir(), "copy")}} {
 		err := Run("willow", append(cmd, "--data", dir))
 		if err == nil || !strings.Contains(err.Error(), "use 'grove <command>'") {
 			t.Fatalf("willow %s on Grove's repository: %v", strings.Join(cmd, " "), err)
@@ -326,9 +326,38 @@ func TestRunWith(t *testing.T) {
 	if _, err := Open("willow", dir); err == nil {
 		t.Fatal("Open without the extension opened Grove's repository")
 	}
+	// willow still verifies what is Willow's in it, and says what it left.
+	before, _ := os.ReadFile(filepath.Join(dir, "willow.db"))
+	out, err := printed(func() error { return Run("willow", []string{"verify", "--data", dir}) })
+	if err != nil || !strings.Contains(out, "Not checked: what grove keeps in this repository ('grove verify' checks it)") ||
+		!strings.Contains(out, "All of Willow's integrity checks passed.") || strings.Contains(out, "notes") {
+		t.Fatalf("willow verify on Grove's repository: %v\n%s", err, out)
+	}
+	if after, _ := os.ReadFile(filepath.Join(dir, "willow.db")); string(after) != string(before) {
+		t.Fatal("willow verify wrote to Grove's repository")
+	}
 	s, err := Open("grove", dir, store.WithExtension(ext))
 	if err != nil {
 		t.Fatal(err)
 	}
 	s.Close()
+}
+
+// printed runs fn and returns what it wrote to standard output.
+func printed(fn func() error) (string, error) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		return "", err
+	}
+	stdout := os.Stdout
+	os.Stdout = w
+	done := make(chan string)
+	go func() {
+		b, _ := io.ReadAll(r)
+		done <- string(b)
+	}()
+	err = fn()
+	os.Stdout = stdout
+	w.Close()
+	return <-done, err
 }

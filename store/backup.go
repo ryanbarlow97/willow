@@ -25,11 +25,19 @@ import (
 // beside the repository, such as a key that must not travel with the
 // database it protects.
 func (s *Store) Backup(dir string) (rev int64, objects int, err error) {
+	if s.readOnly {
+		return 0, 0, errReadOnly
+	}
 	if entries, err := os.ReadDir(dir); err == nil && len(entries) > 0 {
 		return 0, 0, fmt.Errorf("%s is not empty; a backup is written to a new directory", dir)
 	} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return 0, 0, err
 	}
+	return s.backupTo(dir)
+}
+
+// backupTo is Backup into a directory that was empty when Backup looked.
+func (s *Store) backupTo(dir string) (rev int64, objects int, err error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return 0, 0, err
 	}
@@ -48,6 +56,13 @@ func (s *Store) Backup(dir string) (rev int64, objects int, err error) {
 	}
 	claim.Close()
 	defer os.Remove(part)
+	// Only now is it known that no other backup is being written here; one
+	// may have finished here since the directory was seen to be empty.
+	if entries, err := os.ReadDir(dir); err != nil {
+		return 0, 0, err
+	} else if len(entries) != 1 {
+		return 0, 0, fmt.Errorf("%s is not empty; a backup is written to a new directory", dir)
+	}
 	if _, err := s.db.Exec("VACUUM INTO ?", part); err != nil {
 		return 0, 0, fmt.Errorf("copying the database: %w", err)
 	}
@@ -79,6 +94,12 @@ func (s *Store) Backup(dir string) (rev int64, objects int, err error) {
 		if err != nil {
 			return 0, 0, err
 		}
+	}
+	// No other backup can have put a database here: none could claim the
+	// directory while this one held it. Were one there all the same, it
+	// stays.
+	if _, err := os.Lstat(name); err == nil {
+		return 0, 0, fmt.Errorf("%s already holds a backup", dir)
 	}
 	if err := os.Rename(part, name); err != nil {
 		return 0, 0, err

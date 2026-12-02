@@ -65,7 +65,8 @@ the same repository. Its command, `grove`, accepts every command above except `s
 reference with the web interface beside them. Nothing on these pages needs Grove.
 
 Grove keeps its web sign-in in the repository, in tables of its own. A repository Grove has
-used is run with `grove` from then on: `willow` refuses it and says so.
+used is run with `grove` from then on: `willow` refuses it and says so. Only
+[willow-verify(1)](/docs/willow-verify) still works on it, as it only reads.
 
 ## OPTIONS
 

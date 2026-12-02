@@ -291,6 +291,11 @@ func run(prog, cmd string, args []string, flags func(*flag.FlagSet), more func()
 		openRepo = store.OpenExisting // never create a repository by accident
 	}
 	s, err := openRepo(*data, opts...)
+	if cmd == "verify" && errors.Is(err, store.ErrOtherServer) {
+		// Another server runs it. What is Willow's in it can still be
+		// verified, reading only; the report says what was not.
+		s, err = store.OpenToVerify(*data, store.CommandName(prog))
+	}
 	if err != nil {
 		if cmd == "init" {
 			abandonInit()
@@ -499,6 +504,11 @@ func run(prog, cmd string, args []string, flags func(*flag.FlagSet), more func()
 				fmt.Println("PROBLEM:", p)
 			}
 			return fmt.Errorf("%d integrity problems found", len(rep.Problems))
+		}
+		if rep.NotChecked != "" {
+			fmt.Println("Not checked:", rep.NotChecked)
+			fmt.Println("All of Willow's integrity checks passed.")
+			break
 		}
 		fmt.Println("All integrity checks passed.")
 	case "checkpoint":

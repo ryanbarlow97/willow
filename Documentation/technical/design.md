@@ -289,7 +289,8 @@ deactivate a user or set an email address. What stays the engine's is what the l
 the audit trail depend on: checking a password, counting every wrong guess, whatever is
 being guessed at (`Attempt`), and issuing and revoking tokens. A repository an extension
 has opened is marked as its own, and `willow` then refuses it rather than change a
-password without the rest.
+password without the rest. `willow verify` still checks what is the engine's in it, and
+only reads.
 
 ## Working copies (`wlw`)
 

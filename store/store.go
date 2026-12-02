@@ -220,13 +220,14 @@ CREATE TABLE IF NOT EXISTS derived (
 
 // Store is a Willow repository: metadata in SQLite, contents in a blob store.
 type Store struct {
-	db      *sql.DB
-	Blobs   *blob.Store
-	writeMu sync.Mutex // serialises write transactions within this process
-	dir     string
-	ro      *sql.DB    // a read-only connection pool (Reader)
-	ext     *Extension // what the server built on Willow adds (extension.go), or nil
-	program string     // the server command named in messages to administrators (CommandName)
+	db       *sql.DB
+	Blobs    *blob.Store
+	writeMu  sync.Mutex // serialises write transactions within this process
+	dir      string
+	ro       *sql.DB    // a read-only connection pool (Reader)
+	ext      *Extension // what the server built on Willow adds (extension.go), or nil
+	program  string     // the server command named in messages to administrators (CommandName)
+	readOnly bool       // opened only to be read (OpenToVerify): nothing is written
 
 	clients  *window              // recent failed sign-ins per client address (throttle.go)
 	nets     *window              // recent failed sign-ins per IPv6 /48 network
@@ -269,13 +270,29 @@ func Open(dir string, opts ...Option) (*Store, error) {
 			o.program = o.ext.Name
 		}
 	}
-	// A new repository's directory is its owner's alone, like what goes in it.
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if o.readOnly && o.ext != nil {
+		return nil, errors.New("store: a repository is opened to verify without an extension")
+	}
+	pragmas := "?_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_pragma=busy_timeout(10000)&_pragma=synchronous(FULL)&_txlock=immediate"
+	if o.readOnly {
+		pragmas = "?mode=ro&_pragma=busy_timeout(10000)"
+		if st, err := os.Stat(filepath.Join(dir, "objects")); err != nil || !st.IsDir() {
+			return nil, fmt.Errorf("%s is an incomplete Willow repository (no objects directory); restore it completely", dir)
+		}
+	} else if err := os.MkdirAll(dir, 0o700); err != nil {
+		// A new repository's directory is its owner's alone, like what goes in it.
 		return nil, err
 	}
-	dsn := "file:" + dsnPath(filepath.Join(dir, "willow.db")) +
-		"?_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_pragma=busy_timeout(10000)&_pragma=synchronous(FULL)&_txlock=immediate"
-	db, err := sql.Open("sqlite", dsn)
+	if !o.readOnly {
+		// A repository this store may not use is refused before the
+		// connection that writes is opened: that connection alone changes a
+		// database file that is not yet in WAL mode, as a backup is not.
+		// The transaction below asks again, and decides.
+		if err := (&Store{ext: o.ext, program: o.program}).admitFile(filepath.Join(dir, "willow.db")); errors.Is(err, ErrOtherServer) {
+			return nil, fmt.Errorf("open the repository: %w", err)
+		}
+	}
+	db, err := sql.Open("sqlite", "file:"+dsnPath(filepath.Join(dir, "willow.db"))+pragmas)
 	if err != nil {
 		return nil, err
 	}
@@ -293,10 +310,18 @@ func Open(dir string, opts ...Option) (*Store, error) {
 		return nil, err
 	}
 	ro.SetMaxOpenConns(4)
-	s := &Store{db: db, ro: ro, dir: dir, ext: o.ext, program: o.program, dummy: dummy, now: time.Now,
+	s := &Store{db: db, ro: ro, dir: dir, ext: o.ext, program: o.program, readOnly: o.readOnly, dummy: dummy, now: time.Now,
 		clients: newWindow(MaxClientFailures), nets: newWindow(MaxNetworkFailures), names: newWindow(MaxFailures), checking: map[accountScope]int{},
 		challenges: map[string]*challenge{}, chPerNet: map[string]int{}, chOrder: list.New()}
 	s.names.persist = true
+	if s.readOnly {
+		// As it is: no upgrade, no mark, and whoever runs it.
+		if s.Blobs, err = blob.Open(filepath.Join(dir, "objects")); err != nil {
+			s.Close()
+			return nil, err
+		}
+		return s, nil
+	}
 	// One transaction, so an upgrade interrupted part way leaves the
 	// repository as it was and can simply be run again, and so nothing is
 	// written to a repository this store may not use.
@@ -321,11 +346,21 @@ func Open(dir string, opts ...Option) (*Store, error) {
 		s.Close()
 		return nil, err
 	}
-	if s.ext != nil && s.ext.Open != nil {
+	if s.ext == nil {
+		return s, nil
+	}
+	if s.ext.Open != nil {
 		if err := s.ext.Open(s); err != nil {
 			s.Close()
 			return nil, err
 		}
+	}
+	// The repository is the extension's from here: only once all of it
+	// could be opened, so that a server that could not start on a
+	// repository leaves it to the one that could.
+	if err := s.tx(s.mark); err != nil {
+		s.Close()
+		return nil, fmt.Errorf("open the repository: %w", err)
 	}
 	return s, nil
 }
@@ -336,6 +371,9 @@ func Open(dir string, opts ...Option) (*Store, error) {
 func (s *Store) initSchema(t *sql.Tx) ([]string, error) {
 	// First, before anything is written.
 	if err := s.admit(t); err != nil {
+		return nil, err
+	}
+	if err := s.complete(t); err != nil {
 		return nil, err
 	}
 	dropped, err := migrate(t, s.program)
@@ -350,13 +388,7 @@ func (s *Store) initSchema(t *sql.Tx) ([]string, error) {
 	if _, err := t.Exec("UPDATE file_changes SET fold = willow_fold(path) WHERE fold = ''"); err != nil {
 		return nil, err
 	}
-	if s.ext == nil {
-		return dropped, nil
-	}
-	if _, err := t.Exec("INSERT OR IGNORE INTO meta(key, value) VALUES ('extension', ?)", s.ext.Name); err != nil {
-		return nil, err
-	}
-	if s.ext.Init != nil {
+	if s.ext != nil && s.ext.Init != nil {
 		if err := s.ext.Init(&Tx{t: t, s: s}); err != nil {
 			return nil, err
 		}
@@ -516,6 +548,18 @@ func OpenExisting(dir string, opts ...Option) (*Store, error) {
 	return Open(dir, opts...)
 }
 
+// OpenToVerify opens a repository that must already exist only to read it,
+// whichever server runs it: for Verify by someone who has Willow and not
+// that server. Nothing is written to it, not the upgrade of a repository an
+// earlier release made and not a mark, and every change is refused. Verify
+// checks all that is Willow's, and reports as NotChecked what the server
+// keeps there of its own.
+func OpenToVerify(dir string, opts ...Option) (*Store, error) {
+	return OpenExisting(dir, append(opts[:len(opts):len(opts)], func(o *openOptions) { o.readOnly = true })...)
+}
+
+var errReadOnly = errors.New("store: the repository is open only to be read")
+
 var tableRe = regexp.MustCompile(`CREATE TABLE IF NOT EXISTS (\w+)`)
 
 // dsnPath escapes the characters that would otherwise end a SQLite file:
@@ -538,6 +582,9 @@ func (s *Store) tx(fn func(*sql.Tx) error) error { return s.txUndo(fn, nil) }
 // txUndo is tx that runs undo, if set, when the transaction fails, before
 // the next write transaction can start.
 func (s *Store) txUndo(fn func(*sql.Tx) error, undo func()) error {
+	if s.readOnly {
+		return errReadOnly
+	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	err := func() error {

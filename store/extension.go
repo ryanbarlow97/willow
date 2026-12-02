@@ -17,7 +17,9 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"os"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -35,12 +37,13 @@ type Extension struct {
 	// Willow's is refused.
 	Tables []string
 	// Init runs in the one transaction in which Open checks who may use the
-	// repository, brings Willow's schema up to date and marks the
-	// repository as this extension's. It creates the extension's tables.
+	// repository and brings Willow's schema up to date. It creates the
+	// extension's tables.
 	Init func(t *Tx) error
 	// Open runs after that transaction has committed and before Open
 	// returns, for what cannot be in it (a key file). (*Store).Dir gives it
-	// the data directory.
+	// the data directory. The repository is marked as this extension's
+	// only after Open has returned nil.
 	Open func(s *Store) error
 	// AccountChanged runs in the transaction that changes or resets u's
 	// password, deactivates u, or sets u's email address; by is who did it.
@@ -64,8 +67,9 @@ const (
 type Option func(*openOptions)
 
 type openOptions struct {
-	program string
-	ext     *Extension
+	program  string
+	ext      *Extension
+	readOnly bool
 }
 
 // CommandName names the command an administrator runs on this server, where
@@ -106,6 +110,20 @@ func (e *Extension) owns(table string) bool {
 	return false
 }
 
+// ErrOtherServer is in the error that refuses a repository another server
+// runs. OpenToVerify opens such a repository, to read it.
+var ErrOtherServer = errors.New("the repository is run by another server")
+
+type otherServerError struct{ err *core.Error }
+
+func (e *otherServerError) Error() string   { return e.err.Error() }
+func (e *otherServerError) Unwrap() []error { return []error{e.err, ErrOtherServer} }
+
+// A runner is the server, other than this store's, that runs a repository:
+// its name where the repository is marked with it, or else a table it has
+// rows in.
+type runner struct{ name, table string }
+
 // admit refuses, within q, a repository this store may not use: one that
 // another extension (or, for a store with none, any extension) is marked as
 // running, and one that holds rows in a table that is neither Willow's nor
@@ -120,9 +138,23 @@ func (e *Extension) owns(table string) bool {
 // (accountChanged), in the snapshot Verify reads and of the copy Backup
 // makes.
 func (s *Store) admit(q Querier) error {
-	rows, err := q.Query("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
-	if err != nil {
+	o, err := s.runBy(q)
+	if err != nil || o == nil {
 		return err
+	}
+	if o.name != "" {
+		return &otherServerError{core.StateError("this repository is run by %s: use '%s <command>' on it, not '%s'", o.name, o.name, s.program)}
+	}
+	return &otherServerError{core.StateError("this repository is run by a server built on Willow, which keeps data in it that '%s' does not (table %s): use that server's own command on it",
+		s.program, o.table)}
+}
+
+// runBy returns, as of q, the other server that runs the repository, or nil
+// if it is this store's to use.
+func (s *Store) runBy(q Querier) (*runner, error) {
+	rows, err := q.Query(`SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite\_%' ESCAPE '\' ORDER BY name`)
+	if err != nil {
+		return nil, err
 	}
 	var others []string
 	meta := false
@@ -130,7 +162,7 @@ func (s *Store) admit(q Querier) error {
 		var n string
 		if err := rows.Scan(&n); err != nil {
 			rows.Close()
-			return err
+			return nil, err
 		}
 		if n == "meta" {
 			meta = true
@@ -141,7 +173,7 @@ func (s *Store) admit(q Querier) error {
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
-		return err
+		return nil, err
 	}
 	name, mark := "", ""
 	if s.ext != nil {
@@ -149,21 +181,84 @@ func (s *Store) admit(q Querier) error {
 	}
 	if meta {
 		if err := q.QueryRow("SELECT value FROM meta WHERE key = 'extension'").Scan(&mark); err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return err
+			return nil, err
 		}
 	}
 	if mark != "" && mark != name {
-		return core.StateError("this repository is run by %s: use '%s <command>' on it, not '%s'", mark, mark, s.program)
+		return &runner{name: mark}, nil
 	}
 	for _, n := range others {
 		var used bool
 		if err := q.QueryRow(`SELECT EXISTS(SELECT 1 FROM "` + strings.ReplaceAll(n, `"`, `""`) + `")`).Scan(&used); err != nil {
-			return err
+			return nil, err
 		}
 		if used {
-			return core.StateError("this repository is run by a server built on Willow, which keeps data in it that '%s' does not (table %s): use that server's own command on it",
-				s.program, n)
+			return &runner{table: n}, nil
 		}
+	}
+	return nil, nil
+}
+
+// admitFile is admit of the database file p as it is, reading only.
+func (s *Store) admitFile(p string) error {
+	if st, err := os.Stat(p); err != nil || st.Size() == 0 {
+		return nil // a new repository
+	}
+	db, err := sql.Open("sqlite", "file:"+dsnPath(p)+"?mode=ro&_pragma=busy_timeout(10000)")
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	t, err := db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return err
+	}
+	defer t.Rollback()
+	return s.admit(t)
+}
+
+// mark records, within t, that the repository is this store's extension's
+// and which tables the extension keeps in it.
+func (s *Store) mark(t *sql.Tx) error {
+	if err := s.admit(t); err != nil {
+		return err
+	}
+	if _, err := t.Exec("INSERT OR IGNORE INTO meta(key, value) VALUES ('extension', ?)", s.ext.Name); err != nil {
+		return err
+	}
+	tables := append([]string(nil), s.ext.Tables...)
+	sort.Strings(tables)
+	_, err := t.Exec("INSERT OR REPLACE INTO meta(key, value) VALUES ('extension_tables', ?)", strings.Join(tables, ","))
+	return err
+}
+
+// complete refuses, within t, a repository that has lost a table its
+// extension kept in it when it was last opened: an incomplete restore must
+// fail rather than have Init make the table again, empty.
+func (s *Store) complete(t *sql.Tx) error {
+	var kept string
+	var meta bool
+	if err := t.QueryRow("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta')").Scan(&meta); err != nil || !meta {
+		return err
+	}
+	if err := t.QueryRow("SELECT value FROM meta WHERE key = 'extension_tables'").Scan(&kept); err != nil || kept == "" {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return err
+	}
+	var missing []string
+	for _, n := range strings.Split(kept, ",") {
+		var have bool
+		if err := t.QueryRow("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?)", n).Scan(&have); err != nil {
+			return err
+		}
+		if !have {
+			missing = append(missing, n)
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("%s is an incomplete Willow repository (missing tables: %s); restore it completely", s.dir, strings.Join(missing, ", "))
 	}
 	return nil
 }
@@ -200,6 +295,9 @@ func (s *Store) Reader() Querier { return s.ro }
 // stay readable in the database file: the space they held is zeroed.
 // TruncateWAL then removes the copies in the write-ahead log.
 func (s *Store) Scrub(fn func(t *Tx) error) error {
+	if s.readOnly {
+		return errReadOnly
+	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	ctx := context.Background()
@@ -233,6 +331,9 @@ func (s *Store) Scrub(fn func(t *Tx) error) error {
 // write-ahead log beside it. It reports whether it could: it cannot while
 // another connection is reading, and is then worth trying again later.
 func (s *Store) TruncateWAL() (bool, error) {
+	if s.readOnly {
+		return false, errReadOnly
+	}
 	var busy, logged, moved int
 	if err := s.db.QueryRow("PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &logged, &moved); err != nil {
 		return false, err

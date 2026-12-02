@@ -41,8 +41,8 @@ needs a very good reason, and is discussed in an issue first.
  - What only a server built on Willow needs is that server's code. It
    keeps its tables in the repository as a `store.Extension` and
    changes them only through `Update`, with the audit event in the
-   same transaction. It never writes Willow's tables, and Willow never
-   names its tables.
+   same transaction. It never writes Willow's tables, but for keys of
+   its own in `meta`, and Willow never names its tables.
 
  - Every change to a repository appends an audit event, including the
    refusals that matter (a failed sign-in, a failed signature).

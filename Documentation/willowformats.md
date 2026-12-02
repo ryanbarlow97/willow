@@ -22,8 +22,8 @@ A blob is written to a temporary file, flushed to disk, renamed into place and i
 flushed, before any database row may refer to it.
 
 A server built on Willow may keep tables of its own in `willow.db`, and files of its own
-beside it. The `meta` row `extension` then names that server, and `willow` leaves the
-repository to it ([willow(1)](/docs/willow)).
+beside it. The `meta` row `extension` then names that server and `extension_tables` lists
+its tables, and `willow` leaves the repository to it ([willow(1)](/docs/willow)).
 
 ## CANONICAL ENCODING
 

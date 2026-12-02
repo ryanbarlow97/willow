@@ -609,3 +609,264 @@ func TestScrub(t *testing.T) {
 	// Later writes are ordinary ones again.
 	f.note(f.bob, "plain")
 }
+
+// TestOpenToVerify: someone with Willow and not the server that runs a
+// repository can still verify what is Willow's in it. Nothing is written,
+// and the report says what was not checked.
+func TestOpenToVerify(t *testing.T) {
+	// A repository the first release left, which a server had used.
+	dir := t.TempDir()
+	firstRelease(t, dir, true)
+	before, _ := os.ReadFile(filepath.Join(dir, "willow.db"))
+	s, err := OpenToVerify(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep, err := s.Verify(nil)
+	if err != nil || len(rep.Problems) != 0 || rep.Audit == 0 {
+		t.Fatalf("verify: %v, %+v", err, rep)
+	}
+	if !strings.Contains(rep.NotChecked, "table trusted_devices") {
+		t.Fatalf("not checked: %q", rep.NotChecked)
+	}
+	// Every change is refused.
+	if err := s.ResetPassword(System, "alice", "a reset passphrase"); !errors.Is(err, errReadOnly) {
+		t.Fatalf("a password reset: %v", err)
+	}
+	if err := s.Update(func(t *Tx) error { return nil }); !errors.Is(err, errReadOnly) {
+		t.Fatalf("Update: %v", err)
+	}
+	if err := s.Scrub(func(t *Tx) error { return nil }); !errors.Is(err, errReadOnly) {
+		t.Fatalf("Scrub: %v", err)
+	}
+	if _, err := s.TruncateWAL(); !errors.Is(err, errReadOnly) {
+		t.Fatalf("TruncateWAL: %v", err)
+	}
+	if _, _, err := s.Backup(filepath.Join(t.TempDir(), "copy")); !errors.Is(err, errReadOnly) {
+		t.Fatalf("Backup: %v", err)
+	}
+	if _, err := s.Authenticate("alice", "not the password", "192.0.2.1"); err == nil {
+		t.Fatal("a failed sign-in was counted in a repository open only to be read")
+	}
+	s.Close()
+	if after, _ := os.ReadFile(filepath.Join(dir, "willow.db")); string(after) != string(before) {
+		t.Fatal("the repository was written to")
+	}
+
+	// One its server has marked: the report names the server, and a
+	// damaged audit event is still found.
+	server := &Extension{Name: "grove", Tables: []string{"trusted_devices", "two_factor", "recovery_codes", "security_keys", "external_accounts"},
+		Verify: func(q Querier, r *VerifyReport) error { r.Count("rows", 1); return nil }}
+	if s, err = OpenExisting(dir, WithExtension(server)); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	if _, err := OpenExisting(dir); !errors.Is(err, ErrOtherServer) {
+		t.Fatalf("opened without its server: %v", err)
+	}
+	if s, err = OpenToVerify(dir); err != nil {
+		t.Fatal(err)
+	}
+	if rep, err = s.Verify(nil); err != nil || len(rep.Problems) != 0 || len(rep.Extension) != 0 ||
+		rep.NotChecked != "what grove keeps in this repository ('grove verify' checks it)" {
+		t.Fatalf("verify of grove's repository: %v, %+v", err, rep)
+	}
+	s.Close()
+	db := rawDB(t, dir)
+	if _, err := db.Exec("UPDATE audit SET username = 'mallory' WHERE seq = 1"); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	if s, err = OpenToVerify(dir); err != nil {
+		t.Fatal(err)
+	}
+	if rep, err = s.Verify(nil); err != nil || len(rep.Problems) == 0 {
+		t.Fatalf("verify of a damaged audit trail: %v, %+v", err, rep)
+	}
+	s.Close()
+
+	// A repository that is Willow's own has nothing left unchecked, and
+	// the server itself does not open its repository this way.
+	dir = t.TempDir()
+	firstRelease(t, dir, false)
+	if s, err = OpenToVerify(dir); err != nil {
+		t.Fatal(err)
+	}
+	if rep, err = s.Verify(nil); err != nil || len(rep.Problems) != 0 || rep.NotChecked != "" {
+		t.Fatalf("verify of Willow's own repository: %v, %+v", err, rep)
+	}
+	s.Close()
+	if s, err := OpenToVerify(dir, WithExtension(server)); err == nil {
+		s.Close()
+		t.Fatal("opened to verify with an extension")
+	}
+	if _, err := OpenToVerify(filepath.Join(t.TempDir(), "none")); err == nil {
+		t.Fatal("opened a repository that does not exist")
+	}
+}
+
+// TestExtensionTablesStayRequired: a repository that has lost a table its
+// extension kept in it is incomplete, and is not opened with the table made
+// again, empty. A table the extension keeps from a later version on is
+// made, and required from then on.
+func TestExtensionTablesStayRequired(t *testing.T) {
+	n := &notes{}
+	dir := t.TempDir()
+	s, err := Open(dir, WithExtension(n.extension()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	later := n.extension()
+	later.Tables = []string{"notes", "more_notes"}
+	init := later.Init
+	later.Init = func(t *Tx) error {
+		if _, err := t.Exec("CREATE TABLE IF NOT EXISTS more_notes (note TEXT NOT NULL)"); err != nil {
+			return err
+		}
+		return init(t)
+	}
+	if s, err = OpenExisting(dir, WithExtension(later)); err != nil {
+		t.Fatalf("a later version with one more table: %v", err)
+	}
+	s.Close()
+	for _, lost := range []string{"more_notes", "notes"} {
+		db := rawDB(t, dir)
+		if _, err := db.Exec("DROP TABLE " + lost); err != nil {
+			t.Fatal(err)
+		}
+		db.Close()
+		for name, open := range map[string]func(string, ...Option) (*Store, error){"Open": Open, "OpenExisting": OpenExisting} {
+			s, err := open(dir, WithExtension(later))
+			if err == nil {
+				s.Close()
+				t.Fatalf("%s opened a repository without its table %s", name, lost)
+			}
+			if !strings.Contains(err.Error(), "incomplete Willow repository (missing tables: ") || !strings.Contains(err.Error(), lost) {
+				t.Fatalf("%s without %s: %v", name, lost, err)
+			}
+		}
+		var made int
+		db = rawDB(t, dir)
+		db.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE name = ?", lost).Scan(&made)
+		db.Close()
+		if made != 0 {
+			t.Fatalf("the lost table %s was made again", lost)
+		}
+	}
+}
+
+// TestExtensionThatCannotOpenLeavesNoMark: a server that could not start on
+// a repository has not taken it over, and Willow goes on running it.
+func TestExtensionThatCannotOpenLeavesNoMark(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CreateUser(nil, "alice", "Alice Example", "alice@example.org", pw, RoleProgrammer); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	n := &notes{}
+	e := n.extension()
+	e.Open = func(*Store) error { return errors.New("no key") }
+	if s, err := OpenExisting(dir, WithExtension(e)); err == nil || err.Error() != "no key" {
+		if s != nil {
+			s.Close()
+		}
+		t.Fatalf("an extension that cannot open: %v", err)
+	}
+	if s, err = OpenExisting(dir); err != nil {
+		t.Fatalf("willow, after a server failed to start on its repository: %v", err)
+	}
+	if err := s.ResetPassword(System, "alice", "a reset passphrase"); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	// Once it opens, the repository is its own.
+	e.Open = func(s *Store) error { return s.Update(func(t *Tx) error { return nil }) }
+	if s, err = OpenExisting(dir, WithExtension(e)); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	if _, err := OpenExisting(dir); !errors.Is(err, ErrOtherServer) {
+		t.Fatalf("willow, after the server started: %v", err)
+	}
+}
+
+// TestRefusedRepositoryIsNotWritten: a backup's database is not yet in the
+// mode a running repository's is, and opening it to write would change the
+// file. A store that may not use it leaves every byte as it was.
+func TestRefusedRepositoryIsNotWritten(t *testing.T) {
+	n := &notes{}
+	f := setupWith(t, n.extension())
+	f.note(f.alice, "a note")
+	copyDir := filepath.Join(t.TempDir(), "copy")
+	if _, _, err := f.s.Backup(copyDir); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := os.ReadFile(filepath.Join(copyDir, "willow.db"))
+	for name, open := range map[string]func(string, ...Option) (*Store, error){"Open": Open, "OpenExisting": OpenExisting} {
+		if s, err := open(copyDir); !errors.Is(err, ErrOtherServer) {
+			if s != nil {
+				s.Close()
+			}
+			t.Fatalf("%s of another server's backup: %v", name, err)
+		}
+	}
+	after, _ := os.ReadFile(filepath.Join(copyDir, "willow.db"))
+	if string(after) != string(before) {
+		t.Fatal("the refused backup was written to")
+	}
+	for _, f := range []string{"willow.db-wal", "willow.db-shm"} {
+		if _, err := os.Stat(filepath.Join(copyDir, f)); err == nil {
+			t.Fatalf("the refused backup gained %s", f)
+		}
+	}
+
+	// A table whose name only looks like one of SQLite's own is another
+	// server's all the same.
+	dir := t.TempDir()
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	db := rawDB(t, dir)
+	for _, q := range []string{"CREATE TABLE sqliteextra (n INTEGER)", "INSERT INTO sqliteextra VALUES (1)"} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db.Close()
+	if s, err := OpenExisting(dir); !errors.Is(err, ErrOtherServer) || !strings.Contains(err.Error(), "table sqliteextra") {
+		if s != nil {
+			s.Close()
+		}
+		t.Fatalf("a repository with rows in sqliteextra: %v", err)
+	}
+}
+
+// TestBackupDoesNotReplaceABackup: a backup that found its directory empty,
+// and then waited while another was written there, leaves that one alone.
+func TestBackupDoesNotReplaceABackup(t *testing.T) {
+	f := setup(t)
+	dir := filepath.Join(t.TempDir(), "copy")
+	if _, _, err := f.s.Backup(dir); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := os.ReadFile(filepath.Join(dir, "willow.db"))
+	if _, err := f.s.CreateUser(nil, "dave", "Dave Example", "dave@example.org", pw, RoleProgrammer); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := f.s.backupTo(dir); err == nil || !strings.Contains(err.Error(), "is not empty") {
+		t.Fatalf("a second backup into the directory: %v", err)
+	}
+	if after, _ := os.ReadFile(filepath.Join(dir, "willow.db")); string(after) != string(before) {
+		t.Fatal("the first backup was replaced")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "willow.db.part")); err == nil {
+		t.Fatal("the refused backup left its part behind")
+	}
+}

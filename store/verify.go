@@ -33,6 +33,9 @@ type VerifyReport struct {
 	Problems   []string `json:"problems"`
 	// Extension is what the repository's extension checked (Extension.Verify).
 	Extension []Counted `json:"extension,omitempty"`
+	// NotChecked says what was not checked, for a repository opened with
+	// OpenToVerify that another server runs: what that server keeps in it.
+	NotChecked string `json:"not_checked,omitempty"`
 }
 
 // Counted is how many of something a verification checked.
@@ -82,9 +85,18 @@ func (s *Store) Verify(anchors []Anchor) (*VerifyReport, error) {
 }
 
 func (s *Store) verify(t *sql.Tx, anchors []Anchor, r *VerifyReport) error {
-	// What is verified is the repository this store may use, and all of it.
-	if err := s.admit(t); err != nil {
+	// What is verified is the repository this store may use, and all of it;
+	// or, of one opened only to verify, all that is Willow's.
+	if !s.readOnly {
+		if err := s.admit(t); err != nil {
+			return err
+		}
+	} else if o, err := s.runBy(t); err != nil {
 		return err
+	} else if o != nil && o.name != "" {
+		r.NotChecked = fmt.Sprintf("what %s keeps in this repository ('%s verify' checks it)", o.name, o.name)
+	} else if o != nil {
+		r.NotChecked = fmt.Sprintf("what the server that runs this repository keeps in it (table %s): that server's own verify checks it", o.table)
 	}
 	blobOK := map[string]bool{}
 	checkBlob := func(h, where string) {

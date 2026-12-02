@@ -251,7 +251,12 @@ func run(prog, cmd string, args []string, flags func(*flag.FlagSet), more func()
 		"user set-email":    {*username != "" && *email != "", "user set-email --username U --email E"},
 		"user set-role":     {*username != "" && flagSet(fs, "role"), "user set-role --username U --role admin|programmer|viewer"},
 		"area access":       {*path != "" && *everyone != "", "area access --path P --everyone contributor|reader|none"},
-		"area member":       {*remove || flagSet(fs, "role"), "area member --path P --username U (--role admin|contributor|reader | --remove)"},
+		"user deactivate":   {*username != "", "user deactivate --username U"},
+		"user unlock":       {*username != "", "user unlock --username U"},
+		"area add":          {*path != "" && *kind != "", "area add --path P --kind compound|study|effort --title T [--description D]"},
+		"area restrict":     {*path != "", "area restrict --path P --members a,b,c (or --open)"},
+		"area member":       {*path != "" && *username != "" && (*remove || flagSet(fs, "role")), "area member --path P --username U (--role admin|contributor|reader | --remove)"},
+		"area members":      {*path != "", "area members --path P"},
 		"backup":            {*out != "", "backup --data DIR --out NEWDIR"},
 	}
 	if n, asked := needs[cmd]; asked && !n.ok {
@@ -259,6 +264,9 @@ func run(prog, cmd string, args []string, flags func(*flag.FlagSet), more func()
 	}
 	var as []store.Anchor
 	for _, f := range anc {
+		if cmd != "verify" {
+			break // the flag is verify's; elsewhere it is ignored, as it was
+		}
 		b, err := os.ReadFile(f)
 		if err != nil {
 			return err
@@ -487,7 +495,7 @@ func run(prog, cmd string, args []string, flags func(*flag.FlagSet), more func()
 			fmt.Printf("%-12s %-20s %s\n", m.Role, m.Username, m.FullName)
 		}
 	case "verify":
-		rep, err := s.Verify(as)
+		rep, err := verify(s, *data, prog, as)
 		if err != nil {
 			return err
 		}
@@ -576,6 +584,22 @@ func logRequests(h http.Handler) http.Handler {
 			log.Printf("%s %s %s", r.Method, r.URL.Path, time.Since(start).Round(time.Millisecond))
 		}
 	})
+}
+
+// verify is s.Verify, for the verify command. Another server may have taken
+// the repository after s was opened and before its snapshot was read: it is
+// then verified as that server's is, reading only.
+func verify(s *store.Store, data, prog string, as []store.Anchor) (*store.VerifyReport, error) {
+	rep, err := s.Verify(as)
+	if !errors.Is(err, store.ErrOtherServer) {
+		return rep, err
+	}
+	ro, err := store.OpenToVerify(data, store.CommandName(prog))
+	if err != nil {
+		return nil, err
+	}
+	defer ro.Close()
+	return ro.Verify(as)
 }
 
 // flagSet reports whether name was given on the command line.

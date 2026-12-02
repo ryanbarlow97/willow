@@ -36,19 +36,24 @@ func (s *Store) Backup(dir string) (rev int64, objects int, err error) {
 	return s.backupTo(dir)
 }
 
+// backupClaim is what the database's name holds while a backup is being
+// written beside it.
+const backupClaim = "A Willow backup is being written to this directory. This file is replaced by its database when the backup is complete.\n"
+
 // backupTo is Backup into a directory that was empty when Backup looked.
 func (s *Store) backupTo(dir string) (rev int64, objects int, err error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return 0, 0, err
 	}
-	// The backup claims the database's name with an empty file, which is no
-	// repository to any command, and copies the database under another
-	// name. The copy gets the claimed name last: once it is known to be a
-	// copy this store may make (admit), since a command that began before
-	// another server took the repository over must not leave a backup of it
-	// behind, and once every object it names is beside it. Nothing else can
-	// take the name meanwhile: init and another backup claim it the same
-	// way.
+	// The backup claims the database's name with a file that says what it
+	// is, which is no repository and no place to make one (it is not empty,
+	// and not a database), and copies the database under another name. The
+	// copy gets the claimed name last: once it is known to be a copy this
+	// store may make (admit), since a command that began before another
+	// server took the repository over must not leave a backup of it behind,
+	// and once every object it names is beside it. Nothing else can take
+	// the name meanwhile: init and another backup claim it the same way,
+	// and nothing opens the claim as a repository.
 	name, part := filepath.Join(dir, "willow.db"), filepath.Join(dir, "willow.db.part")
 	claim, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
@@ -57,7 +62,14 @@ func (s *Store) backupTo(dir string) (rev int64, objects int, err error) {
 		}
 		return 0, 0, err
 	}
-	claim.Close()
+	_, err = claim.WriteString(backupClaim)
+	if cerr := claim.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		os.Remove(name)
+		return 0, 0, err
+	}
 	// Only now is it known that no other backup is being written here. One
 	// may have been left here unfinished since the directory was seen to
 	// be empty, and what it left is not this backup's to tidy.

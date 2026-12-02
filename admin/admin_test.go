@@ -388,6 +388,14 @@ func TestWrongCommandDoesNotTakeARepository(t *testing.T) {
 		{"user", "set-role", "--username", "root"},
 		{"area", "access", "--path", "S"},
 		{"area", "member", "--path", "S", "--username", "root"},
+		{"area", "member", "--path", "S", "--remove"},
+		{"area", "member", "--username", "root", "--remove"},
+		{"area", "members"},
+		{"area", "add", "--kind", "study", "--title", "A study"},
+		{"area", "add", "--path", "S", "--title", "A study"},
+		{"area", "restrict", "--open"},
+		{"user", "deactivate"},
+		{"user", "unlock"},
 	} {
 		if err := grove(args...); err == nil || !strings.HasPrefix(err.Error(), "usage: grove "+args[0]) {
 			t.Fatalf("grove %s: %v", strings.Join(args, " "), err)
@@ -410,5 +418,55 @@ func TestWrongCommandDoesNotTakeARepository(t *testing.T) {
 	}
 	if _, err := Open("willow", dir); !errors.Is(err, store.ErrOtherServer) {
 		t.Fatalf("willow, after a grove command that ran: %v", err)
+	}
+	// The anchor is verify's: a command that reads none is not refused for
+	// one that is not there.
+	if err := grove("user", "unlock", "--username", "root", "--anchor", filepath.Join(t.TempDir(), "none.json")); err != nil {
+		t.Fatalf("user unlock with an anchor: %v", err)
+	}
+}
+
+// TestVerifyOfARepositoryTakenMeanwhile: a verify that opened the repository
+// before another server took it reports on it as it would have had it
+// opened it after, reading only.
+func TestVerifyOfARepositoryTakenMeanwhile(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "repo")
+	stdin = bufio.NewReader(strings.NewReader("a long password\n"))
+	if err := Run("willow", []string{"init", "--data", dir, "--admin", "root", "--name", "Root Example", "--email", "root@example.org"}); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open("willow", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	head, err := s.Verify(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ext := &store.Extension{Name: "grove", Tables: []string{"grove_notes"}, Init: func(t *store.Tx) error {
+		_, err := t.Exec("CREATE TABLE IF NOT EXISTS grove_notes (note TEXT NOT NULL)")
+		return err
+	}}
+	g, err := store.OpenExisting(dir, store.CommandName("grove"), store.WithExtension(ext))
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Close()
+	if _, err := s.Verify(nil); !errors.Is(err, store.ErrOtherServer) {
+		t.Fatalf("the store's own verify, once the repository is another server's: %v", err)
+	}
+	rep, err := verify(s, dir, "willow", []store.Anchor{head.Head})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Problems) > 0 || rep.NotChecked == "" || rep.Head.Rev != head.Head.Rev {
+		t.Fatalf("the report: %+v", rep)
+	}
+	// The anchors are kept: one the repository does not hold is a problem.
+	wrong := head.Head
+	wrong.AuditHash = strings.Repeat("0", len(wrong.AuditHash))
+	if rep, err = verify(s, dir, "willow", []store.Anchor{wrong}); err != nil || len(rep.Problems) == 0 {
+		t.Fatalf("an anchor the repository does not hold: %v, %+v", err, rep)
 	}
 }

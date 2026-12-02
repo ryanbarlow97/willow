@@ -1041,6 +1041,48 @@ func TestBackupDoesNotReplaceABackup(t *testing.T) {
 		t.Fatal("the refused backup left its claim behind")
 	}
 
+	// A backup's claim, while the backup is being written, is no repository
+	// and no place to make one: nothing opens it, and it is left as it is.
+	dir = filepath.Join(t.TempDir(), "held")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	held := filepath.Join(dir, "willow.db")
+	if err := os.WriteFile(held, []byte(backupClaim), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ext := &Extension{Name: "grove", Tables: []string{"grove_notes"}, Init: func(t *Tx) error {
+		_, err := t.Exec("CREATE TABLE IF NOT EXISTS grove_notes (note TEXT NOT NULL)")
+		return err
+	}}
+	for name, open := range map[string]func() (*Store, error){
+		"Open":                  func() (*Store, error) { return Open(dir) },
+		"Open, by an extension": func() (*Store, error) { return Open(dir, WithExtension(ext)) },
+		"OpenExisting":          func() (*Store, error) { return OpenExisting(dir) },
+		"OpenToVerify":          func() (*Store, error) { return OpenToVerify(dir) },
+	} {
+		s, err := open()
+		if err == nil {
+			s.Close()
+			t.Fatalf("%s opened a backup's claim", name)
+		}
+		if errors.Is(err, ErrOtherServer) {
+			t.Fatalf("%s took a backup's claim for another server's repository: %v", name, err)
+		}
+		if b, _ := os.ReadFile(held); string(b) != backupClaim {
+			t.Fatalf("%s wrote to a backup's claim", name)
+		}
+		if entries, _ := os.ReadDir(dir); len(entries) != 1 {
+			t.Fatalf("%s left something beside a backup's claim: %v", name, entries)
+		}
+	}
+	if _, _, err := f.s.backupTo(dir); err == nil || !strings.Contains(err.Error(), "is not empty") {
+		t.Fatalf("a backup where another is being written: %v", err)
+	}
+	if b, _ := os.ReadFile(held); string(b) != backupClaim {
+		t.Fatal("the other backup's claim was replaced")
+	}
+
 	// The finished backup is a repository.
 	src := setup(t)
 	alice, _ := src.s.UserByName("alice")
@@ -1055,5 +1097,31 @@ func TestBackupDoesNotReplaceABackup(t *testing.T) {
 		t.Fatalf("the finished backup: %v", err)
 	} else {
 		s.Close()
+	}
+}
+
+// TestAccountChangedSeesTheNewAddress: the extension is told of the user as
+// they are after the change, and the audit event keeps the old address.
+func TestAccountChangedSeesTheNewAddress(t *testing.T) {
+	n := &notes{}
+	e := n.extension()
+	var told string
+	e.AccountChanged = func(t *Tx, by, u *User, what AccountChange) error {
+		if what == EmailSet {
+			told = u.Email
+		}
+		return nil
+	}
+	f := setupWith(t, e)
+	if err := f.s.SetEmail(f.admin, "alice", "alice.new@example.org"); err != nil {
+		t.Fatal(err)
+	}
+	if told != "alice.new@example.org" {
+		t.Fatalf("the extension was told of %q", told)
+	}
+	var detail string
+	if err := f.s.db.QueryRow("SELECT detail FROM audit WHERE action = 'user.email' AND target = 'alice'").Scan(&detail); err != nil ||
+		!strings.Contains(detail, `"from":"alice@example.org"`) || !strings.Contains(detail, `"to":"alice.new@example.org"`) {
+		t.Fatalf("audit: %v %s", err, detail)
 	}
 }

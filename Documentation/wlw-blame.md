@@ -22,7 +22,8 @@ access.
 
 Blame is *derived data*: the server computes each version's attribution from the previous
 version's attribution and caches it, so blaming a long-lived program costs work only for its
-newest revisions. Binary files cannot be blamed.
+newest revisions. Binary files cannot be blamed. A file that was binary once is attributed from
+the first text version after that.
 
 ## OPTIONS
 

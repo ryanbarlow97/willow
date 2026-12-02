@@ -400,9 +400,11 @@ func (s *Store) Log(prefix string, limit int, before int64, a *Access) ([]Change
 		if err != nil {
 			return nil, err
 		}
-		if e, err := fileAt(s.db, p, h); err != nil {
+		// A file, also one since deleted, has a lineage; a directory has
+		// none, unless it stands where a file once was.
+		if dir, err := isDirAt(s.db, p, h); err != nil {
 			return nil, err
-		} else if e != nil {
+		} else if !dir {
 			vs, err := lineage(s.db, p, h, a)
 			if err != nil {
 				return nil, err
@@ -554,10 +556,22 @@ func lineage(q querier, p string, r int64, a *Access) ([]Version, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, _, ok := copiedFrom(hist[lifeStart(hist):], a); !ok {
+	// A deletion that ends the history ends the file's last life, and is
+	// part of it: a deleted file is followed back as a living one is.
+	alive := hist
+	if n := len(hist); n > 0 && hist[n-1].Action == "D" {
+		alive = hist[:n-1]
+	}
+	start := lifeStart(alive)
+	from, fromRev, ok := copiedFrom(alive[start:], a)
+	if !ok {
 		return hist, nil
 	}
-	return blameChain(q, p, r, a)
+	anc, err := blameChain(q, from, fromRev, a)
+	if err != nil {
+		return nil, err
+	}
+	return append(anc, hist[start:]...), nil
 }
 
 // blameChain is the sequence of versions whose content leads to p at r:
@@ -1091,7 +1105,13 @@ func (s *Store) Blame(path string, rev int64, a *Access) ([]BlameLine, error) {
 			return nil, err
 		}
 		if diff.IsBinary(b) {
-			return nil, core.BadRequest("%s is a binary file", p)
+			if i == len(hist)-1 {
+				return nil, core.BadRequest("%s is a binary file", p)
+			}
+			// The file was binary here and is text now: no line is older
+			// than the first text version after this one.
+			prevLines, tags = nil, nil
+			continue
 		}
 		lines := diff.SplitLines(string(b))
 		tags = diff.Attribute(prevLines, tags, lines, hist[i].Rev)

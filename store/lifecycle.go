@@ -161,17 +161,17 @@ func lifecycleOnCommit(t querier, u *User, cs *Changeset) ([]string, error) {
 					fc.Path, StateDevelopment, cs.Rev, core.Now()); err != nil {
 					return nil, err
 				}
-				if fc.From != "" {
-					// A program renamed onto a path where another was once
-					// validated starts afresh: that program's baseline would
-					// hide this one's authors from the independence check,
-					// and its QC link and dependencies are not this one's.
-					// As unlinking does, its QC program becomes an ordinary
-					// program again.
+				if fc.Action == "A" {
+					// A program added or renamed onto a path where another
+					// was once validated starts afresh: that program's
+					// baseline would hide this one's authors from the
+					// independence check, and its QC link and dependencies
+					// are not this one's. As unlinking does, its QC program
+					// becomes an ordinary program again.
 					if _, err := t.Exec(`UPDATE programs SET role = 'production' WHERE path = (SELECT qc_path FROM programs WHERE path = ?)`, fc.Path); err != nil {
 						return nil, err
 					}
-					if _, err := t.Exec("UPDATE programs SET validated_rev = 0, qc_path = '' WHERE path = ?", fc.Path); err != nil {
+					if _, err := t.Exec("UPDATE programs SET validated_rev = 0, qc_path = '', state_rev = ? WHERE path = ?", cs.Rev, fc.Path); err != nil {
 						return nil, err
 					}
 					if _, err := t.Exec("DELETE FROM program_deps WHERE path = ?", fc.Path); err != nil {
@@ -1211,17 +1211,20 @@ func (s *Store) Tracker(prefix string) ([]TrackerRow, error) {
 		return nil, err
 	}
 	frag, args := underPrefix("p.path", p)
+	// A program's reviews are those since its file was last added: the
+	// reviews of a program deleted from its path are not its own.
+	const own = ` AND r.rev >= COALESCE((SELECT MAX(f.rev) FROM file_changes f WHERE f.path = p.path AND f.action = 'A'), 0)`
 	rows, err := s.db.Query(`SELECT p.path, p.role, p.state, p.state_rev, p.validated_rev, p.qc_path, p.updated_at,
 		COALESCE((SELECT MAX(f.rev) FROM file_changes f WHERE f.path = p.path), 0),
 		COALESCE((SELECT c.author FROM file_changes f JOIN changesets c ON c.rev = f.rev WHERE f.path = p.path ORDER BY f.rev DESC LIMIT 1), ''),
 		COALESCE((SELECT u.username FROM locks l JOIN users u ON u.id = l.user_id WHERE l.path = p.path), ''),
 		COALESCE((SELECT r.id FROM reviews r WHERE r.path = p.path AND r.state = 'open'), 0),
 		COALESCE((SELECT u.username FROM reviews r JOIN users u ON u.id = r.reviewer_id WHERE r.path = p.path AND r.state = 'open'), ''),
-		COALESCE((SELECT u.username FROM reviews r JOIN users u ON u.id = r.reviewer_id WHERE r.path = p.path AND r.state = 'approved' ORDER BY r.id DESC LIMIT 1), ''),
+		COALESCE((SELECT u.username FROM reviews r JOIN users u ON u.id = r.reviewer_id WHERE r.path = p.path AND r.state = 'approved'`+own+` ORDER BY r.id DESC LIMIT 1), ''),
 		COALESCE((SELECT c.created_at FROM file_changes f JOIN changesets c ON c.rev = f.rev WHERE f.path = p.path ORDER BY f.rev DESC LIMIT 1), ''),
-		COALESCE((SELECT r.state FROM reviews r WHERE r.path = p.path AND r.state != 'superseded' ORDER BY r.id DESC LIMIT 1), ''),
-		COALESCE((SELECT u.username FROM reviews r JOIN users u ON u.id = r.reviewer_id WHERE r.path = p.path AND r.state != 'superseded' ORDER BY r.id DESC LIMIT 1), ''),
-		COALESCE((SELECT r.closed_at FROM reviews r WHERE r.path = p.path AND r.state = 'approved' ORDER BY r.id DESC LIMIT 1), '')
+		COALESCE((SELECT r.state FROM reviews r WHERE r.path = p.path AND r.state != 'superseded'`+own+` ORDER BY r.id DESC LIMIT 1), ''),
+		COALESCE((SELECT u.username FROM reviews r JOIN users u ON u.id = r.reviewer_id WHERE r.path = p.path AND r.state != 'superseded'`+own+` ORDER BY r.id DESC LIMIT 1), ''),
+		COALESCE((SELECT r.closed_at FROM reviews r WHERE r.path = p.path AND r.state = 'approved'`+own+` ORDER BY r.id DESC LIMIT 1), '')
 		FROM programs p WHERE p.state != 'retired' AND p.role = 'production' AND `+frag+` ORDER BY p.path`, args...)
 	if err != nil {
 		return nil, err

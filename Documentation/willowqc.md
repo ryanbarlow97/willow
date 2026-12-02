@@ -47,6 +47,10 @@ again in *development* under the new one, with no QC link or dependencies, becau
 validation and its signatures are tied to the path they cover. Its history goes with it, so
 everyone who wrote it under an earlier name is still one of its authors.
 
+A file added where a program was deleted is a new program as well: in *development*, with no
+QC link or dependencies, whatever the deleted program had. Earlier changes at that path still
+count when it is first validated: whoever made them cannot be its reviewer.
+
 ## WHAT A REVIEW COVERS
 
 A review pins its *scope*: the program and every declared dependency at their current

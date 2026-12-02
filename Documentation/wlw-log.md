@@ -24,7 +24,7 @@ access are left out, and revisions that touched only such files are not shown.
 The log of a file follows it through renames ([wlw-mv(1)](/docs/wlw-mv)), as `svn log` does:
 each revision shows the file under the path it had then, and the rename is shown as `R` with
 the path and revision it came from. The history stops at a rename from an area you cannot
-access.
+access. The log of a deleted file follows it in the same way.
 
 ## OPTIONS
 

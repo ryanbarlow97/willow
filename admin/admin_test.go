@@ -361,3 +361,54 @@ func printed(fn func() error) (string, error) {
 	w.Close()
 	return <-done, err
 }
+
+// TestWrongCommandDoesNotTakeARepository: a command that is wrong is told so
+// before the repository is opened, so a server built on Willow has not made
+// a Willow repository its own with a command that never ran.
+func TestWrongCommandDoesNotTakeARepository(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "repo")
+	stdin = bufio.NewReader(strings.NewReader("a long password\n"))
+	if err := Run("willow", []string{"init", "--data", dir, "--admin", "root", "--name", "Root Example", "--email", "root@example.org"}); err != nil {
+		t.Fatal(err)
+	}
+	ext := &store.Extension{Name: "grove", Tables: []string{"grove_notes"}, Init: func(t *store.Tx) error {
+		_, err := t.Exec("CREATE TABLE IF NOT EXISTS grove_notes (note TEXT NOT NULL)")
+		return err
+	}}
+	grove := func(args ...string) error {
+		return RunWith("grove", append(args, "--data", dir), nil,
+			func() ([]store.Option, error) { return []store.Option{store.WithExtension(ext)}, nil })
+	}
+	for _, args := range [][]string{
+		{"backup"},
+		{"user", "add", "--username", "pat"},
+		{"user", "add-key", "--username", "root"},
+		{"user", "set-password"},
+		{"user", "set-email", "--username", "root"},
+		{"user", "set-role", "--username", "root"},
+		{"area", "access", "--path", "S"},
+		{"area", "member", "--path", "S", "--username", "root"},
+	} {
+		if err := grove(args...); err == nil || !strings.HasPrefix(err.Error(), "usage: grove "+args[0]) {
+			t.Fatalf("grove %s: %v", strings.Join(args, " "), err)
+		}
+	}
+	if err := grove("verify", "--anchor", filepath.Join(t.TempDir(), "none.json")); err == nil {
+		t.Fatal("verify with an anchor that is not there")
+	}
+	if err := grove("verify", "stray"); err == nil || !strings.Contains(err.Error(), "unexpected argument") {
+		t.Fatalf("verify with an argument that is no flag: %v", err)
+	}
+	s, err := Open("willow", dir)
+	if err != nil {
+		t.Fatalf("willow, after grove commands that were wrong: %v", err)
+	}
+	s.Close()
+	// A command that runs makes it Grove's.
+	if err := grove("verify"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open("willow", dir); !errors.Is(err, store.ErrOtherServer) {
+		t.Fatalf("willow, after a grove command that ran: %v", err)
+	}
+}

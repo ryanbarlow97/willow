@@ -41,28 +41,40 @@ func (s *Store) backupTo(dir string) (rev int64, objects int, err error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return 0, 0, err
 	}
-	// The database is copied under another name, which this backup claims
-	// for itself, and gets its own name last: once it is known to be a copy
-	// this store may make (admit), since a command that began before
+	// The backup claims the database's name with an empty file, which is no
+	// repository to any command, and copies the database under another
+	// name. The copy gets the claimed name last: once it is known to be a
+	// copy this store may make (admit), since a command that began before
 	// another server took the repository over must not leave a backup of it
-	// behind, and once every object it names is beside it.
+	// behind, and once every object it names is beside it. Nothing else can
+	// take the name meanwhile: init and another backup claim it the same
+	// way.
 	name, part := filepath.Join(dir, "willow.db"), filepath.Join(dir, "willow.db.part")
-	claim, err := os.OpenFile(part, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	claim, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		if errors.Is(err, fs.ErrExist) {
-			return 0, 0, fmt.Errorf("another backup is being written to %s", dir)
+			return 0, 0, fmt.Errorf("%s is not empty; a backup is written to a new directory", dir)
 		}
 		return 0, 0, err
 	}
 	claim.Close()
-	defer os.Remove(part)
-	// Only now is it known that no other backup is being written here; one
-	// may have finished here since the directory was seen to be empty.
-	if entries, err := os.ReadDir(dir); err != nil {
-		return 0, 0, err
-	} else if len(entries) != 1 {
+	// Only now is it known that no other backup is being written here. One
+	// may have been left here unfinished since the directory was seen to
+	// be empty, and what it left is not this backup's to tidy.
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 {
+		os.Remove(name)
+		if err != nil {
+			return 0, 0, err
+		}
 		return 0, 0, fmt.Errorf("%s is not empty; a backup is written to a new directory", dir)
 	}
+	done := false
+	defer func() {
+		os.Remove(part)
+		if !done {
+			os.Remove(name)
+		}
+	}()
 	if _, err := s.db.Exec("VACUUM INTO ?", part); err != nil {
 		return 0, 0, fmt.Errorf("copying the database: %w", err)
 	}
@@ -95,15 +107,11 @@ func (s *Store) backupTo(dir string) (rev int64, objects int, err error) {
 			return 0, 0, err
 		}
 	}
-	// No other backup can have put a database here: none could claim the
-	// directory while this one held it. Were one there all the same, it
-	// stays.
-	if _, err := os.Lstat(name); err == nil {
-		return 0, 0, fmt.Errorf("%s already holds a backup", dir)
-	}
+	// Over the claim, which is this backup's own.
 	if err := os.Rename(part, name); err != nil {
 		return 0, 0, err
 	}
+	done = true
 	return rev, len(hashes), nil
 }
 

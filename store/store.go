@@ -471,7 +471,7 @@ func OpenExisting(dir string, opts ...Option) (*Store, error) {
 	if st, err := os.Stat(p); err != nil || st.Size() == 0 {
 		return nil, fmt.Errorf("no Willow repository in %s (create one with 'willow init')", dir)
 	}
-	db, err := sql.Open("sqlite", "file:"+dsnPath(p)+"?mode=ro")
+	db, err := sql.Open("sqlite", "file:"+dsnPath(p)+"?mode=ro&_pragma=busy_timeout(10000)")
 	if err != nil {
 		return nil, err
 	}

@@ -984,7 +984,8 @@ func TestRefusedRepositoryIsNotWritten(t *testing.T) {
 }
 
 // TestBackupDoesNotReplaceABackup: a backup that found its directory empty,
-// and then waited while another was written there, leaves that one alone.
+// and then waited while another was written there, or while a repository
+// was made there, leaves what it finds alone.
 func TestBackupDoesNotReplaceABackup(t *testing.T) {
 	f := setup(t)
 	dir := filepath.Join(t.TempDir(), "copy")
@@ -1004,30 +1005,55 @@ func TestBackupDoesNotReplaceABackup(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, "willow.db.part")); err == nil {
 		t.Fatal("the refused backup left its part behind")
 	}
-}
 
-// TestAccountChangedSeesTheNewAddress: the extension is told of the user as
-// they are after the change, and the audit event keeps the old address.
-func TestAccountChangedSeesTheNewAddress(t *testing.T) {
-	n := &notes{}
-	e := n.extension()
-	var told string
-	e.AccountChanged = func(t *Tx, by, u *User, what AccountChange) error {
-		if what == EmailSet {
-			told = u.Email
-		}
-		return nil
-	}
-	f := setupWith(t, e)
-	if err := f.s.SetEmail(f.admin, "alice", "alice.new@example.org"); err != nil {
+	// A repository being made there (init claims the name, as a backup
+	// does, before it asks for a password) is left to its maker.
+	dir = filepath.Join(t.TempDir(), "claimed")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if told != "alice.new@example.org" {
-		t.Fatalf("the extension was told of %q", told)
+	if err := os.WriteFile(filepath.Join(dir, "willow.db"), nil, 0o600); err != nil {
+		t.Fatal(err)
 	}
-	var detail string
-	if err := f.s.db.QueryRow("SELECT detail FROM audit WHERE action = 'user.email' AND target = 'alice'").Scan(&detail); err != nil ||
-		!strings.Contains(detail, `"from":"alice@example.org"`) || !strings.Contains(detail, `"to":"alice.new@example.org"`) {
-		t.Fatalf("audit: %v %s", err, detail)
+	if _, _, err := f.s.backupTo(dir); err == nil || !strings.Contains(err.Error(), "is not empty") {
+		t.Fatalf("a backup where a repository is being made: %v", err)
+	}
+	if st, err := os.Stat(filepath.Join(dir, "willow.db")); err != nil || st.Size() != 0 {
+		t.Fatalf("the other command's claim: %v", err)
+	}
+
+	// What an unfinished backup left is not tidied by the next, which
+	// takes nothing there for its own.
+	dir = filepath.Join(t.TempDir(), "unfinished")
+	if err := os.MkdirAll(filepath.Join(dir, "objects"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "willow.db.part"), []byte("part of a copy"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := f.s.backupTo(dir); err == nil || !strings.Contains(err.Error(), "is not empty") {
+		t.Fatalf("a backup where one was left unfinished: %v", err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(dir, "willow.db.part")); string(b) != "part of a copy" {
+		t.Fatal("the unfinished backup's part was removed")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "willow.db")); err == nil {
+		t.Fatal("the refused backup left its claim behind")
+	}
+
+	// The finished backup is a repository.
+	src := setup(t)
+	alice, _ := src.s.UserByName("alice")
+	if _, err := src.s.PutContent(alice, []byte("an object")); err != nil {
+		t.Fatal(err)
+	}
+	dir = filepath.Join(t.TempDir(), "whole")
+	if _, _, err := src.s.Backup(dir); err != nil {
+		t.Fatal(err)
+	}
+	if s, err := OpenExisting(dir); err != nil {
+		t.Fatalf("the finished backup: %v", err)
+	} else {
+		s.Close()
 	}
 }

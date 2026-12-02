@@ -238,6 +238,37 @@ func run(prog, cmd string, args []string, flags func(*flag.FlagSet), more func()
 	default:
 		return fmt.Errorf("%w %q", ErrUnknownCommand, cmd)
 	}
+	// What a command needs is asked for before the repository is opened: a
+	// command that is wrong has not run on it, and a server built on Willow
+	// has not made the repository its own with it.
+	needs := map[string]struct {
+		ok       bool
+		synopsis string
+	}{
+		"user add":          {*username != "" && *name != "" && *email != "", `user add --username U --name "Full Name" --email E`},
+		"user add-key":      {*username != "" && *keyFile != "", "user add-key --username U --key FILE.pub"},
+		"user set-password": {*username != "", "user set-password --username U"},
+		"user set-email":    {*username != "" && *email != "", "user set-email --username U --email E"},
+		"user set-role":     {*username != "" && flagSet(fs, "role"), "user set-role --username U --role admin|programmer|viewer"},
+		"area access":       {*path != "" && *everyone != "", "area access --path P --everyone contributor|reader|none"},
+		"area member":       {*remove || flagSet(fs, "role"), "area member --path P --username U (--role admin|contributor|reader | --remove)"},
+		"backup":            {*out != "", "backup --data DIR --out NEWDIR"},
+	}
+	if n, asked := needs[cmd]; asked && !n.ok {
+		return errors.New("usage: " + prog + " " + n.synopsis)
+	}
+	var as []store.Anchor
+	for _, f := range anc {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			return err
+		}
+		var a store.Anchor
+		if err := json.Unmarshal(b, &a); err != nil {
+			return fmt.Errorf("%s: %w", f, err)
+		}
+		as = append(as, a)
+	}
 	opts := []store.Option{store.CommandName(prog)}
 	if more != nil {
 		o, err := more()
@@ -343,9 +374,6 @@ func run(prog, cmd string, args []string, flags func(*flag.FlagSet), more func()
 		log.Printf("Willow serving %s on %s", *data, *addr)
 		return Serve(ctx, ln, logRequests(mux))
 	case "user add":
-		if *username == "" || *name == "" || *email == "" {
-			return errors.New("usage: " + prog + " user add --username U --name \"Full Name\" --email E")
-		}
 		pw, err := password("Password for "+*username+": ", true)
 		if err != nil {
 			return err
@@ -356,9 +384,6 @@ func run(prog, cmd string, args []string, flags func(*flag.FlagSet), more func()
 		}
 		fmt.Printf("Added %s (%s), role %s\n", u.Username, u.FullName, u.Role)
 	case "user add-key":
-		if *username == "" || *keyFile == "" {
-			return errors.New("usage: " + prog + " user add-key --username U --key FILE.pub")
-		}
 		var b []byte
 		if *keyFile == "-" {
 			b, err = io.ReadAll(stdin)
@@ -378,9 +403,6 @@ func run(prog, cmd string, args []string, flags func(*flag.FlagSet), more func()
 		}
 		fmt.Printf("Added SSH key %s (%s) to %s\n", k.Fingerprint, k.Title, u.Username)
 	case "user set-password":
-		if *username == "" {
-			return errors.New("usage: " + prog + " user set-password --username U")
-		}
 		if _, err := s.UserByName(*username); err != nil {
 			return fmt.Errorf("%s: %w", *username, err)
 		}
@@ -393,17 +415,11 @@ func run(prog, cmd string, args []string, flags func(*flag.FlagSet), more func()
 		}
 		fmt.Printf("Set a new password for %s and revoked their tokens\n", *username)
 	case "user set-email":
-		if *username == "" || *email == "" {
-			return errors.New("usage: " + prog + " user set-email --username U --email E")
-		}
 		if err := s.SetEmail(store.System, *username, *email); err != nil {
 			return err
 		}
 		fmt.Printf("Changed the email address of %s to %s\n", *username, *email)
 	case "user set-role":
-		if *username == "" || !flagSet(fs, "role") {
-			return errors.New("usage: " + prog + " user set-role --username U --role admin|programmer|viewer")
-		}
 		if err := s.SetUserRole(store.System, *username, *role); err != nil {
 			return err
 		}
@@ -436,9 +452,6 @@ func run(prog, cmd string, args []string, flags func(*flag.FlagSet), more func()
 		}
 		fmt.Printf("Updated access to %s\n", *path)
 	case "area access":
-		if *path == "" || *everyone == "" {
-			return errors.New("usage: " + prog + " area access --path P --everyone contributor|reader|none")
-		}
 		if err := s.SetAreaEveryone(store.System, *path, *everyone); err != nil {
 			return err
 		}
@@ -448,8 +461,6 @@ func run(prog, cmd string, args []string, flags func(*flag.FlagSet), more func()
 		r := *role
 		if *remove {
 			r = ""
-		} else if !flagSet(fs, "role") {
-			return errors.New("usage: " + prog + " area member --path P --username U (--role admin|contributor|reader | --remove)")
 		}
 		if err := s.SetAreaMember(store.System, *path, *username, r); err != nil {
 			return err
@@ -476,18 +487,6 @@ func run(prog, cmd string, args []string, flags func(*flag.FlagSet), more func()
 			fmt.Printf("%-12s %-20s %s\n", m.Role, m.Username, m.FullName)
 		}
 	case "verify":
-		var as []store.Anchor
-		for _, f := range anc {
-			b, err := os.ReadFile(f)
-			if err != nil {
-				return err
-			}
-			var a store.Anchor
-			if err := json.Unmarshal(b, &a); err != nil {
-				return fmt.Errorf("%s: %w", f, err)
-			}
-			as = append(as, a)
-		}
 		rep, err := s.Verify(as)
 		if err != nil {
 			return err
@@ -522,9 +521,6 @@ func run(prog, cmd string, args []string, flags func(*flag.FlagSet), more func()
 		b, _ := json.MarshalIndent(rep.Head, "", "  ")
 		fmt.Println(string(b))
 	case "backup":
-		if *out == "" {
-			return errors.New("usage: " + prog + " backup --data DIR --out NEWDIR")
-		}
 		rev, n, err := s.Backup(*out)
 		if err != nil {
 			return err

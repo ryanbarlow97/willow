@@ -255,6 +255,21 @@ func (s *Store) Output(id int64) (*Output, error) {
 	return o, nil
 }
 
+// OutputBefore returns the newest output recorded before output id whose
+// content has this hash, or nil if there is none: the run that made a file
+// which a later run read.
+func (s *Store) OutputBefore(hash string, id int64) (*Output, error) {
+	var prev int64
+	err := s.db.QueryRow("SELECT id FROM outputs WHERE hash = ? AND id < ? ORDER BY id DESC LIMIT 1", hash, id).Scan(&prev)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return s.Output(prev)
+}
+
 // Outputs returns the latest record for every output path under prefix.
 func (s *Store) Outputs(prefix string) ([]Output, error) {
 	p, err := core.NormPath(prefix)

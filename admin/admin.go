@@ -2,8 +2,8 @@
 // administers and verifies a Willow repository on the server that holds it.
 //
 // A server built on Willow keeps these commands under its own name by
-// handing the ones it does not replace to Run: Grove, the web platform, adds
-// its interface to serve and passes everything else through.
+// handing the ones it does not replace to Run or RunWith: Grove, the web
+// platform, adds its interface to serve and passes everything else through.
 package admin
 
 import (
@@ -47,8 +47,6 @@ const usage = `  PROG init --data DIR --admin USER --name "Full Name" --email E
   PROG user set-role --data DIR --username U --role admin|programmer|viewer   change a site role
   PROG user deactivate --data DIR --username U
   PROG user unlock --data DIR --username U     lift a lockout after failed passwords
-  PROG user reset-2fa --data DIR --username U   turn off a user's two-factor sign-in
-  PROG user reset-2fa --data DIR --all   remove everyone's authenticator app, after losing the secret key
   PROG area add --data DIR --path P --kind compound|study|effort --title T [--description D]
   PROG area restrict --data DIR --path P --members a,b,c   (or --open to lift the restriction)
   PROG area access --data DIR --path P --everyone contributor|reader|none   what non-members may do
@@ -60,9 +58,6 @@ const usage = `  PROG init --data DIR --admin USER --name "Full Name" --email E
 `
 
 const usageNotes = `
-Every command takes --secret-key FILE (or ENV_SECRET_KEY_FILE): the key that
-encrypts two-factor secrets, made on first use. Defaults to DIR/secret.key.
-
 Passwords are prompted for (or read from stdin when it is not a terminal).
 Offline administration commands are recorded in the audit trail as "system".
 `
@@ -74,9 +69,7 @@ func Commands(prog string) string {
 }
 
 // Notes is the text that follows the command list in a usage message.
-func Notes(prog string) string {
-	return strings.ReplaceAll(usageNotes, "ENV", strings.ToUpper(prog))
-}
+func Notes(prog string) string { return usageNotes }
 
 // Usage is the willow command's usage message.
 func Usage() string {
@@ -84,10 +77,6 @@ func Usage() string {
 		Commands(DefaultName) + "  willow --version\n" + Notes(DefaultName) +
 		"\nThe full reference is served by every Willow server at /docs.\n"
 }
-
-// SecretKeyEnv names the environment variable that gives the secret key file
-// to the program named prog: WILLOW_SECRET_KEY_FILE for willow.
-func SecretKeyEnv(prog string) string { return strings.ToUpper(prog) + "_SECRET_KEY_FILE" }
 
 var stdin = bufio.NewReader(os.Stdin)
 
@@ -119,9 +108,15 @@ var ErrUnknownCommand = errors.New("unknown command")
 
 // Run runs one command as the program named prog: args are the command line
 // after the program's name, such as {"user", "add", "--data", "/srv/willow"}.
-// The name appears in messages and usage, and gives the environment variable
-// that names the secret key file (see SecretKeyEnv).
-func Run(prog string, args []string) error {
+// The name appears in messages and usage.
+func Run(prog string, args []string) error { return RunWith(prog, args, nil, nil) }
+
+// RunWith is Run for a server built on Willow that opens the repository its
+// own way (store.WithExtension), with flags of its own on every command.
+// flags, if not nil, adds them to the command's flag set, so that they are
+// parsed with Willow's; opts, if not nil, is asked once the command line has
+// been parsed for the options the repository is then opened with.
+func RunWith(prog string, args []string, flags func(*flag.FlagSet), opts func() ([]store.Option, error)) error {
 	if len(args) == 0 {
 		return ErrUnknownCommand
 	}
@@ -129,22 +124,18 @@ func Run(prog string, args []string) error {
 	if (cmd == "user" || cmd == "area") && len(args) > 0 {
 		cmd, args = cmd+" "+args[0], args[1:]
 	}
-	return run(prog, cmd, args)
+	return run(prog, cmd, args, flags, opts)
 }
 
 // Open opens the existing repository in the data directory dir for the
-// program named prog, with the secret key in keyFile (or, when that is
-// empty, in dir). It never creates a repository: a mistyped directory, or an
-// empty database file, must not become an empty repository that then
+// program named prog. It never creates a repository: a mistyped directory,
+// or an empty database file, must not become an empty repository that then
 // "passes" verification.
-func Open(prog, dir, keyFile string, opts ...store.Option) (*store.Store, error) {
+func Open(prog, dir string, opts ...store.Option) (*store.Store, error) {
 	if st, err := os.Stat(filepath.Join(dir, "willow.db")); err != nil || st.Size() == 0 {
 		return nil, noRepository(prog, dir)
 	}
-	if keyFile == "" {
-		keyFile = filepath.Join(dir, store.SecretKeyName)
-	}
-	return store.OpenExisting(dir, append([]store.Option{store.SecretKeyFile(keyFile), store.CommandName(prog)}, opts...)...)
+	return store.OpenExisting(dir, append([]store.Option{store.CommandName(prog)}, opts...)...)
 }
 
 func noRepository(prog, dir string) error {
@@ -192,7 +183,7 @@ type anchors []string
 func (a *anchors) String() string     { return strings.Join(*a, ",") }
 func (a *anchors) Set(v string) error { *a = append(*a, v); return nil }
 
-func run(prog, cmd string, args []string) error {
+func run(prog, cmd string, args []string, flags func(*flag.FlagSet), more func() ([]store.Option, error)) error {
 	fs := flag.NewFlagSet(cmd, flag.ExitOnError)
 	data := fs.String("data", "./data", "repository data directory")
 	addr := fs.String("addr", ":8080", "listen address")
@@ -211,12 +202,13 @@ func run(prog, cmd string, args []string) error {
 	everyone := fs.String("everyone", "", "area access for non-members: contributor, reader or none")
 	remove := fs.Bool("remove", false, "area member: remove the user from the area's members")
 	publicURL := fs.String("public-url", "", "the address users reach the server at; wlw sign-ins must be signed for it")
-	keyPath := fs.String("secret-key", os.Getenv(SecretKeyEnv(prog)), "the key file that encrypts two-factor secrets (default DIR/"+store.SecretKeyName+")")
-	all := fs.Bool("all", false, "reset-2fa: remove every user's authenticator app")
 	out := fs.String("out", "", "backup: the new directory to write the copy to")
 	var anc, proxies anchors
 	fs.Var(&anc, "anchor", "anchor JSON file from '"+prog+" checkpoint' (repeatable)")
 	fs.Var(&proxies, "trusted-proxy", "reverse proxy address or CIDR prefix whose X-Forwarded-For names the client (repeatable, or comma separated)")
+	if flags != nil {
+		flags(fs)
+	}
 	fs.Parse(args)
 	// Every argument belongs to a flag. One that does not would end the
 	// flags there: "area restrict --path S/QC x --open" would restrict.
@@ -235,7 +227,7 @@ func run(prog, cmd string, args []string) error {
 			return errors.New("usage: " + prog + " init --data DIR --admin USER --name \"Full Name\" --email E")
 		}
 	case "serve", "user add", "user add-key", "user set-password", "user set-email", "user set-role",
-		"user deactivate", "user unlock", "user reset-2fa", "area add", "area restrict", "area access",
+		"user deactivate", "user unlock", "area add", "area restrict", "area access",
 		"area member", "area members", "verify", "checkpoint", "backup":
 		// Never create a repository by accident: a mistyped --data, or an
 		// empty database file, must not become an empty repository that then
@@ -245,6 +237,14 @@ func run(prog, cmd string, args []string) error {
 		}
 	default:
 		return fmt.Errorf("%w %q", ErrUnknownCommand, cmd)
+	}
+	opts := []store.Option{store.CommandName(prog)}
+	if more != nil {
+		o, err := more()
+		if err != nil {
+			return err
+		}
+		opts = append(opts, o...)
 	}
 	var initPassword string
 	if cmd == "init" {
@@ -256,9 +256,6 @@ func run(prog, cmd string, args []string) error {
 		initPassword = pw
 	}
 	_, objErr := os.Lstat(filepath.Join(*data, "objects"))
-	if *keyPath == "" {
-		*keyPath = filepath.Join(*data, store.SecretKeyName)
-	}
 	if cmd == "init" {
 		// Claim the database file exclusively: if another init got there
 		// while this one waited at the prompt, stop without touching it.
@@ -292,12 +289,6 @@ func run(prog, cmd string, args []string) error {
 	openRepo := store.Open
 	if cmd != "init" {
 		openRepo = store.OpenExisting // never create a repository by accident
-	}
-	opts := []store.Option{store.SecretKeyFile(*keyPath), store.CommandName(prog)}
-	if cmd == "user reset-2fa" {
-		// Deleting two-factor secrets needs no key, so this is the way back
-		// from a lost one.
-		opts = append(opts, store.WithoutSecretKey())
 	}
 	s, err := openRepo(*data, opts...)
 	if err != nil {
@@ -423,36 +414,6 @@ func run(prog, cmd string, args []string) error {
 			return err
 		}
 		fmt.Printf("Unlocked %s: their failed password attempts are cleared\n", *username)
-	case "user reset-2fa":
-		if *all {
-			if *username != "" {
-				return errors.New("usage: " + prog + " user reset-2fa (--username U | --all)")
-			}
-			names, kept, err := s.ResetAllTwoFactor(store.System)
-			if err != nil {
-				return err
-			}
-			if len(kept) > 0 {
-				fmt.Printf("Removed the authenticator app of %s; they keep two-factor authentication with their security keys\n", strings.Join(kept, ", "))
-			}
-			if len(names) == 1 {
-				fmt.Print("Turned off two-factor authentication for 1 user")
-			} else {
-				fmt.Printf("Turned off two-factor authentication for %d users", len(names))
-			}
-			if len(names) > 0 {
-				fmt.Printf(" (%s); they sign in with their password alone until they set it up again", strings.Join(names, ", "))
-			}
-			fmt.Println()
-			return nil
-		}
-		if *username == "" {
-			return errors.New("usage: " + prog + " user reset-2fa (--username U | --all)")
-		}
-		if err := s.ResetTwoFactor(store.System, *username); err != nil {
-			return err
-		}
-		fmt.Printf("Turned off two-factor authentication for %s; they sign in with their password alone until they set it up again\n", *username)
 	case "area add":
 		if err := s.CreateArea(store.System, store.Area{Path: *path, Kind: *kind, Title: *title, Description: *desc}); err != nil {
 			return err
@@ -526,8 +487,12 @@ func run(prog, cmd string, args []string) error {
 		if err != nil {
 			return err
 		}
-		fmt.Printf("Checked %d revisions, %d blobs, %d audit events, %d signatures, %d reviews, %d two-factor secrets\n",
-			rep.Changesets, rep.Blobs, rep.Audit, rep.Signatures, rep.Reviews, rep.TwoFactor)
+		fmt.Printf("Checked %d revisions, %d blobs, %d audit events, %d signatures, %d reviews",
+			rep.Changesets, rep.Blobs, rep.Audit, rep.Signatures, rep.Reviews)
+		for _, c := range rep.Extension {
+			fmt.Printf(", %d %s", c.N, c.What)
+		}
+		fmt.Println()
 		fmt.Printf("Head r%d %s, audit #%d %s\n", rep.Head.Rev, rep.Head.ChangesetID, rep.Head.AuditSeq, rep.Head.AuditHash)
 		if len(rep.Problems) > 0 {
 			for _, p := range rep.Problems {
@@ -554,7 +519,7 @@ func run(prog, cmd string, args []string) error {
 		if err != nil {
 			return err
 		}
-		fmt.Printf("Backed up %s at r%d to %s (%d objects; the secret key is not in it)\n", *data, rev, *out, n)
+		fmt.Printf("Backed up %s at r%d to %s (%d objects)\n", *data, rev, *out, n)
 		fmt.Printf("Check it with '%s verify --data %s'.\n", prog, *out)
 	}
 	return nil

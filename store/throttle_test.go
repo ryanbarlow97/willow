@@ -398,9 +398,9 @@ func TestPendingChecks(t *testing.T) {
 	}
 	cur.done()
 	f := setup(t)
-	release, locked, err := f.s.accountAttempt(f.alice.ID, scopeSignIn)
+	release, locked, err := f.s.accountAttempt(f.alice.ID, ScopeSignIn)
 	for i := 1; i < MaxFailures && err == nil; i++ {
-		_, _, err = f.s.accountAttempt(f.alice.ID, scopeSignIn)
+		_, _, err = f.s.accountAttempt(f.alice.ID, ScopeSignIn)
 	}
 	if locked || err != nil {
 		t.Fatal(locked, err)

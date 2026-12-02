@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -50,7 +51,7 @@ CREATE TABLE IF NOT EXISTS tokens (
 	created_at TEXT NOT NULL,
 	expires_at TEXT NOT NULL,
 	key_id INTEGER NOT NULL DEFAULT 0,
-	external_id INTEGER NOT NULL DEFAULT 0
+	external_id INTEGER NOT NULL DEFAULT 0 -- the origin Tx.IssueToken was given
 );
 CREATE TABLE IF NOT EXISTS ssh_keys (
 	id INTEGER PRIMARY KEY,
@@ -63,13 +64,6 @@ CREATE TABLE IF NOT EXISTS ssh_keys (
 	last_used_at TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS ssh_keys_user ON ssh_keys(user_id);
-CREATE TABLE IF NOT EXISTS email_changes (
-	user_id INTEGER PRIMARY KEY REFERENCES users(id),
-	email TEXT NOT NULL,
-	token_hash TEXT NOT NULL UNIQUE,
-	created_at TEXT NOT NULL,
-	expires_at TEXT NOT NULL
-);
 CREATE TABLE IF NOT EXISTS auth_failures (
 	user_id INTEGER NOT NULL REFERENCES users(id),
 	scope TEXT NOT NULL,
@@ -82,48 +76,6 @@ CREATE TABLE IF NOT EXISTS name_failures (
 );
 CREATE INDEX IF NOT EXISTS name_failures_name ON name_failures(name, at);
 CREATE INDEX IF NOT EXISTS name_failures_at ON name_failures(at);
-CREATE TABLE IF NOT EXISTS trusted_devices (
-	id INTEGER PRIMARY KEY AUTOINCREMENT, -- never reused: failures are counted per id
-	user_id INTEGER NOT NULL REFERENCES users(id),
-	token_hash TEXT NOT NULL UNIQUE,
-	created_at TEXT NOT NULL,
-	used_at INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS trusted_devices_user ON trusted_devices(user_id, used_at);
-CREATE TABLE IF NOT EXISTS two_factor (
-	user_id INTEGER PRIMARY KEY REFERENCES users(id),
-	secret TEXT NOT NULL,
-	enabled_at TEXT NOT NULL DEFAULT '',
-	last_step INTEGER NOT NULL DEFAULT 0,
-	created_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS recovery_codes (
-	user_id INTEGER NOT NULL REFERENCES users(id),
-	code_hash TEXT NOT NULL,
-	PRIMARY KEY (user_id, code_hash)
-);
-CREATE TABLE IF NOT EXISTS security_keys (
-	id INTEGER PRIMARY KEY AUTOINCREMENT, -- never reused, so a stale page cannot remove a newer key
-	user_id INTEGER NOT NULL REFERENCES users(id),
-	title TEXT NOT NULL,
-	credential_id TEXT NOT NULL UNIQUE,
-	public_key BLOB NOT NULL,
-	sign_count INTEGER NOT NULL DEFAULT 0,
-	created_at TEXT NOT NULL,
-	last_used_at TEXT NOT NULL DEFAULT ''
-);
-CREATE INDEX IF NOT EXISTS security_keys_user ON security_keys(user_id);
-CREATE TABLE IF NOT EXISTS external_accounts (
-	id INTEGER PRIMARY KEY AUTOINCREMENT, -- never reused: sessions record the link that started them
-	user_id INTEGER NOT NULL REFERENCES users(id),
-	provider TEXT NOT NULL,
-	subject TEXT NOT NULL,
-	email TEXT NOT NULL DEFAULT '',
-	created_at TEXT NOT NULL,
-	last_used_at TEXT NOT NULL DEFAULT '',
-	UNIQUE (provider, subject),
-	UNIQUE (user_id, provider)
-);
 CREATE TABLE IF NOT EXISTS blobs (hash TEXT PRIMARY KEY, size INTEGER NOT NULL, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS blob_uploads (
 	hash TEXT NOT NULL,
@@ -272,7 +224,8 @@ type Store struct {
 	Blobs   *blob.Store
 	writeMu sync.Mutex // serialises write transactions within this process
 	dir     string
-	key     *secretKey // seals two-factor secrets (secretkey.go); nil when opened WithoutSecretKey
+	ro      *sql.DB    // a read-only connection pool (Reader)
+	ext     *Extension // what the server built on Willow adds (extension.go), or nil
 	program string     // the server command named in messages to administrators (CommandName)
 
 	clients  *window              // recent failed sign-ins per client address (throttle.go)
@@ -284,14 +237,9 @@ type Store struct {
 	dummy    string               // password hash compared for unknown users (constant timing)
 
 	chMu       sync.Mutex
-	challenges map[string]*challenge     // outstanding SSH sign-in challenges
-	chPerNet   map[string]int            // outstanding challenges per client network (challengeLimits)
-	chOrder    *list.List                // keys of s.challenges in the order issued, so of expiry
-	codeMu     sync.Mutex                // serialises second steps of sign-in (CompleteSecondFactor)
-	pending    map[string]*pendingSignIn // sign-ins waiting for their second factor
-
-	// in-session WebAuthn challenges, one of each kind per user (securitykeys.go)
-	waChallenges map[challengeKey]*webauthnChallenge
+	challenges map[string]*challenge // outstanding SSH sign-in challenges
+	chPerNet   map[string]int        // outstanding challenges per client network (challengeLimits)
+	chOrder    *list.List            // keys of s.challenges in the order issued, so of expiry
 
 	passwordChecked func() // tests: runs after a password check succeeds, before its result is used (written)
 }
@@ -306,21 +254,23 @@ const (
 	maxLoginLen   = 254 // the longest email address
 )
 
-// Open opens (creating if needed) the repository rooted at dir, with its
-// secret key (secretkey.go).
+// Open opens (creating if needed) the repository rooted at dir.
 func Open(dir string, opts ...Option) (*Store, error) {
 	var o openOptions
 	for _, f := range opts {
 		f(&o)
 	}
-	if o.keyFile == "" {
-		o.keyFile = filepath.Join(dir, SecretKeyName)
+	if err := o.ext.check(); err != nil {
+		return nil, err
 	}
 	if o.program == "" {
 		o.program = "willow"
+		if o.ext != nil {
+			o.program = o.ext.Name
+		}
 	}
-	blobs, err := blob.Open(filepath.Join(dir, "objects"))
-	if err != nil {
+	// A new repository's directory is its owner's alone, like what goes in it.
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
 	dsn := "file:" + dsnPath(filepath.Join(dir, "willow.db")) +
@@ -330,65 +280,96 @@ func Open(dir string, opts ...Option) (*Store, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(8)
-	if err := migrate(db, o.program); err != nil {
-		db.Close()
-		return nil, err
-	}
-	// One transaction, so an upgrade interrupted part way leaves the
-	// repository as it was and can simply be run again.
-	if err := initSchema(db); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("initialise schema: %w", err)
-	}
-	var key *secretKey
-	if !o.noKey {
-		if key, err = setUpSecretKey(db, o.keyFile, o.program); err != nil {
-			db.Close()
-			return nil, err
-		}
-	}
 	dummy, err := hashPassword("willow-timing-equaliser")
 	if err != nil {
 		db.Close()
 		return nil, err
 	}
-	s := &Store{db: db, Blobs: blobs, dir: dir, key: key, program: o.program, dummy: dummy, now: time.Now,
-		clients: newWindow(MaxClientFailures), nets: newWindow(MaxNetworkFailures), names: newWindow(MaxFailures), checking: map[accountScope]int{},
-		challenges: map[string]*challenge{}, chPerNet: map[string]int{}, chOrder: list.New(), pending: map[string]*pendingSignIn{},
-		waChallenges: map[challengeKey]*webauthnChallenge{}}
-	s.names.persist = true
-	if err := s.loadNames(); err != nil {
+	// Reads for a caller's own tables (Reader) connect apart from the pool,
+	// read-only.
+	ro, err := sql.Open("sqlite", "file:"+dsnPath(filepath.Join(dir, "willow.db"))+"?mode=ro&_pragma=busy_timeout(10000)")
+	if err != nil {
 		db.Close()
 		return nil, err
+	}
+	ro.SetMaxOpenConns(4)
+	s := &Store{db: db, ro: ro, dir: dir, ext: o.ext, program: o.program, dummy: dummy, now: time.Now,
+		clients: newWindow(MaxClientFailures), nets: newWindow(MaxNetworkFailures), names: newWindow(MaxFailures), checking: map[accountScope]int{},
+		challenges: map[string]*challenge{}, chPerNet: map[string]int{}, chOrder: list.New()}
+	s.names.persist = true
+	// One transaction, so an upgrade interrupted part way leaves the
+	// repository as it was and can simply be run again, and so nothing is
+	// written to a repository this store may not use.
+	var dropped []string
+	err = s.tx(func(t *sql.Tx) (err error) {
+		dropped, err = s.initSchema(t)
+		return err
+	})
+	if err != nil {
+		s.Close()
+		return nil, fmt.Errorf("open the repository: %w", err)
+	}
+	for _, d := range dropped {
+		log.Printf("upgrade: %s", d)
+	}
+	// Only now, in a repository that is this store's to use.
+	if s.Blobs, err = blob.Open(filepath.Join(dir, "objects")); err != nil {
+		s.Close()
+		return nil, err
+	}
+	if err := s.loadNames(); err != nil {
+		s.Close()
+		return nil, err
+	}
+	if s.ext != nil && s.ext.Open != nil {
+		if err := s.ext.Open(s); err != nil {
+			s.Close()
+			return nil, err
+		}
 	}
 	return s, nil
 }
 
-func initSchema(db *sql.DB) error {
-	t, err := db.Begin()
+// initSchema brings the repository up to the current schema within t, for
+// the store this process may use it as (admit): Willow's tables, and those
+// of its extension. It returns what migrate reports.
+func (s *Store) initSchema(t *sql.Tx) ([]string, error) {
+	// First, before anything is written.
+	if err := s.admit(t); err != nil {
+		return nil, err
+	}
+	dropped, err := migrate(t, s.program)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	defer t.Rollback()
 	if _, err := t.Exec(schema); err != nil {
-		return err
-	}
-	if _, err := t.Exec("INSERT OR IGNORE INTO meta(key, value) VALUES ('two_factor', '1'), ('security_keys', '1'), ('external_accounts', '1')"); err != nil {
-		return err
+		return nil, err
 	}
 	// Revisions made before the folded name was kept, or by an earlier
 	// Willow run on this repository since, have none yet.
 	if _, err := t.Exec("UPDATE file_changes SET fold = willow_fold(path) WHERE fold = ''"); err != nil {
-		return err
+		return nil, err
 	}
-	return t.Commit()
+	if s.ext == nil {
+		return dropped, nil
+	}
+	if _, err := t.Exec("INSERT OR IGNORE INTO meta(key, value) VALUES ('extension', ?)", s.ext.Name); err != nil {
+		return nil, err
+	}
+	if s.ext.Init != nil {
+		if err := s.ext.Init(&Tx{t: t, s: s}); err != nil {
+			return nil, err
+		}
+	}
+	return dropped, nil
 }
 
 // migrate brings a repository made by an earlier Willow up to the current
 // schema before the schema itself is applied. Tables that are only added are
 // created by the schema (and listed in addedTables); columns added to
-// existing tables are added here.
-func migrate(db *sql.DB, program string) error {
+// existing tables are added here. It returns one line for each thing an
+// administrator should be told.
+func migrate(t *sql.Tx, program string) ([]string, error) {
 	// Columns added since the first release, with the definition that adds
 	// them. Existing rows get the default, which keeps what they meant:
 	// areas let every programmer contribute and members of restricted areas
@@ -407,9 +388,9 @@ func migrate(db *sql.DB, program string) error {
 		{"file_changes", "fold", "TEXT NOT NULL DEFAULT ''"},
 	} {
 		cols := map[string]bool{}
-		rows, err := db.Query("SELECT name FROM pragma_table_info(?)", c.table)
+		rows, err := t.Query("SELECT name FROM pragma_table_info(?)", c.table)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		for rows.Next() {
 			var n string
@@ -417,33 +398,41 @@ func migrate(db *sql.DB, program string) error {
 			cols[n] = true
 		}
 		if err := rows.Close(); err != nil {
-			return err
+			return nil, err
 		}
 		if len(cols) > 0 && !cols[c.column] {
-			if _, err := db.Exec("ALTER TABLE " + c.table + " ADD COLUMN " + c.column + " " + c.def); err != nil {
-				return fmt.Errorf("upgrade %s table: %w", c.table, err)
+			if _, err := t.Exec("ALTER TABLE " + c.table + " ADD COLUMN " + c.column + " " + c.def); err != nil {
+				return nil, fmt.Errorf("upgrade %s table: %w", c.table, err)
 			}
 		}
 	}
 	// Before the schema, which indexes users.email_key.
-	dropped, err := reconcileEmailKeys(db, program)
-	if err != nil {
-		return err
-	}
-	for _, d := range dropped {
-		log.Printf("upgrade: %s", d)
-	}
-	return nil
+	return reconcileEmailKeys(t, program)
 }
 
-// addedTables are tables newer than the first release. A repository from
+// addedTables are tables newer than the first schema. A repository from
 // before them is complete without them; Open creates them. A table with a
-// meta key is required once the repository has that key: Open sets it, so a
-// restore missing two-factor tables (or the security keys) cannot silently
-// turn two-factor off.
-var addedTables = map[string]string{"ssh_keys": "", "email_changes": "", "auth_failures": "", "name_failures": "", "trusted_devices": "",
+// meta key is required once the repository has that key, so a restore
+// missing two-factor tables (or the security keys) cannot silently turn
+// two-factor off.
+var addedTables = map[string]string{"ssh_keys": "", "auth_failures": "", "name_failures": "",
 	"two_factor": "two_factor", "recovery_codes": "two_factor", "security_keys": "security_keys",
 	"external_accounts": "external_accounts"}
+
+// legacyTables are the tables with a meta key. The first release made them,
+// and set their keys, in every repository, for the web sign-in that a server
+// built on Willow now keeps as its Extension. Willow no longer makes or
+// reads them; it still refuses a repository that has lost one.
+var legacyTables = []string{"two_factor", "recovery_codes", "security_keys", "external_accounts"}
+
+// willowTables are the tables of Willow's own schema.
+var willowTables = func() map[string]bool {
+	m := map[string]bool{}
+	for _, t := range tableRe.FindAllStringSubmatch(schema, -1) {
+		m[t[1]] = true
+	}
+	return m
+}()
 
 // OpenExisting opens a repository that must already exist: the database must
 // hold Willow's tables, so a mistyped path or an unrelated SQLite file is never
@@ -460,19 +449,25 @@ func OpenExisting(dir string, opts ...Option) (*Store, error) {
 	// Every table must already exist: an incomplete restore must fail
 	// rather than have its missing tables silently recreated empty (an empty
 	// area_members table would quietly lift every restriction's membership).
-	have := map[string]bool{}
-	rows, err := db.Query(`SELECT name FROM sqlite_master WHERE type = 'table'`)
+	// The tables and the marks are read as of one moment, so a server that
+	// is just making its tables and setting their marks is seen with both
+	// or with neither.
+	have, marked := map[string]bool{}, map[string]bool{}
+	rt, err := db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
 	if err == nil {
-		for rows.Next() {
-			var n string
-			rows.Scan(&n)
-			have[n] = true
+		defer rt.Rollback()
+		var rows *sql.Rows
+		if rows, err = rt.Query(`SELECT name FROM sqlite_master WHERE type = 'table'`); err == nil {
+			for rows.Next() {
+				var n string
+				rows.Scan(&n)
+				have[n] = true
+			}
+			rows.Close()
 		}
-		rows.Close()
 	}
-	marked := map[string]bool{}
 	if have["meta"] {
-		mrows, merr := db.Query("SELECT key FROM meta")
+		mrows, merr := rt.Query("SELECT key FROM meta")
 		if merr != nil {
 			db.Close()
 			return nil, fmt.Errorf("read %s: %w", p, merr)
@@ -496,12 +491,20 @@ func OpenExisting(dir string, opts ...Option) (*Store, error) {
 			marked[key] = true // one surviving table of a set means the set existed
 		}
 	}
+	if rt != nil {
+		rt.Rollback()
+	}
 	db.Close()
 	var missing []string
+	names := append([]string(nil), legacyTables...)
 	for _, t := range tableRe.FindAllStringSubmatch(schema, -1) {
-		key, added := addedTables[t[1]]
-		if !have[t[1]] && (!added || marked[key]) {
-			missing = append(missing, t[1])
+		names = append(names, t[1])
+	}
+	sort.Strings(names)
+	for _, t := range names {
+		key, added := addedTables[t]
+		if !have[t] && (!added || marked[key]) {
+			missing = append(missing, t)
 		}
 	}
 	if err != nil || len(have) == 0 {
@@ -521,10 +524,13 @@ func dsnPath(p string) string {
 	return strings.NewReplacer("%", "%25", "?", "%3F", "#", "%23").Replace(p)
 }
 
-func (s *Store) Close() error { return s.db.Close() }
+func (s *Store) Close() error {
+	s.ro.Close()
+	return s.db.Close()
+}
 
-// DB exposes the read handle (for read-only listing queries, such as Grove's).
-func (s *Store) DB() *sql.DB { return s.db }
+// Dir is the data directory the repository is in.
+func (s *Store) Dir() string { return s.dir }
 
 // tx runs fn inside a serialised write transaction.
 func (s *Store) tx(fn func(*sql.Tx) error) error { return s.txUndo(fn, nil) }
@@ -574,9 +580,15 @@ func (s *Store) snapshot(fn func(*sql.Tx) error) error {
 
 // querier is satisfied by *sql.DB and *sql.Tx.
 type querier interface {
+	Querier
+	Exec(string, ...any) (sql.Result, error)
+}
+
+// Querier reads the repository's database: a transaction (Tx), a snapshot
+// (Extension.Verify) or a read-only connection (Reader).
+type Querier interface {
 	QueryRow(string, ...any) *sql.Row
 	Query(string, ...any) (*sql.Rows, error)
-	Exec(string, ...any) (sql.Result, error)
 }
 
 // ---------------------------------------------------------------- users
@@ -599,20 +611,12 @@ type User struct {
 	IsAdmin  bool   `json:"is_admin"`
 	Active   bool   `json:"active"`
 
-	// signedInWith is the password hash this user's password was checked
-	// against, on a user from Authenticate or CompleteSecondFactor.
-	// IssueToken and BeginSecondFactor refuse the sign-in if the password has
+	// signedInWith is the password hash this user is bound to: the one
+	// their password was checked against (Authenticate, CheckPassword,
+	// ConfirmPassword) or the one they had when BindPassword was asked.
+	// IssueToken and Tx.StillSignedIn refuse the user once the password has
 	// been changed or reset since.
 	signedInWith string
-	// signedInVia is the external account (external.go) a user from
-	// ExternalSignIn signed in with; IssueToken refuses the sign-in if it
-	// has been disconnected since, and the session records it.
-	signedInVia int64
-	// signedInEmail is the address the provider gave for that account,
-	// stored (to show) once the sign-in gets its session.
-	signedInEmail string
-	// passedSecondFactor marks a user from CompleteSecondFactor.
-	passedSecondFactor bool
 }
 
 // samePassword fails with ErrSignInExpired unless the user's password hash
@@ -643,9 +647,6 @@ func requireWriter(u *User) error {
 
 // System is the pseudo user recorded for server-initiated audit events.
 var System = &User{ID: 0, Username: "system", FullName: "Willow system", Role: RoleAdmin, IsAdmin: true, Active: true}
-
-// TokenTTLWeb is the life of a Grove web session.
-const TokenTTLWeb = 12 * time.Hour
 
 func hashPassword(pw string) (string, error) {
 	salt := make([]byte, 16)
@@ -805,18 +806,22 @@ func (s *Store) SetUserActive(actor *User, username string, active bool) error {
 		return core.Forbidden("only administrators can deactivate users")
 	}
 	return s.tx(func(t *sql.Tx) error {
-		res, err := t.Exec("UPDATE users SET active = ? WHERE username = ?", active, username)
+		u, err := scanUser(t.QueryRow("SELECT "+userCols+" FROM users WHERE username = ?", username))
 		if err != nil {
+			if isNotFound(err) {
+				return core.NotFound("user %q not found", username)
+			}
 			return err
 		}
-		if n, _ := res.RowsAffected(); n == 0 {
-			return core.NotFound("user %q not found", username)
+		if _, err := t.Exec("UPDATE users SET active = ? WHERE id = ?", active, u.ID); err != nil {
+			return err
 		}
+		u.Active = active
 		if !active {
-			if _, err := t.Exec("DELETE FROM tokens WHERE user_id = (SELECT id FROM users WHERE username = ?)", username); err != nil {
+			if _, err := t.Exec("DELETE FROM tokens WHERE user_id = ?", u.ID); err != nil {
 				return err
 			}
-			if _, err := t.Exec("DELETE FROM trusted_devices WHERE user_id = (SELECT id FROM users WHERE username = ?)", username); err != nil {
+			if err := s.accountChanged(t, actor, u, Deactivated); err != nil {
 				return err
 			}
 		}
@@ -862,10 +867,7 @@ func (s *Store) ResetPassword(actor *User, username, password string) error {
 		if _, err := t.Exec("DELETE FROM auth_failures WHERE user_id = ?", id); err != nil {
 			return err
 		}
-		if err := forgetDevices(t, id); err != nil {
-			return err
-		}
-		if err := dropEmailChange(t, actor, target, "password reset"); err != nil {
+		if err := s.accountChanged(t, actor, target, PasswordReset); err != nil {
 			return err
 		}
 		return appendAudit(t, actor, "user.password_reset", username, map[string]any{})
@@ -898,52 +900,77 @@ func (s *Store) Users() ([]User, error) {
 }
 
 // Authenticate checks a sign-in from client (its address, as api.ClientKey
-// gives it): login is an email address or a user name. It checks the
-// password only: a caller issuing a session must then ask
-// SecondFactorRequired and, if so, complete the sign-in with
-// BeginSecondFactor and CompleteSecondFactor. Failures are audited
+// gives it): login is an email address or a user name. Failures are audited
 // and throttled per account and per client (throttle.go), so the email address
 // and user name share one allowance; unknown accounts cost the same scrypt
-// work, and are audited and throttled the same way, as known ones.
+// work, and are audited and throttled the same way, as known ones. The user
+// it returns is bound to the password that was checked: IssueToken refuses
+// them once it has been changed or reset.
 func (s *Store) Authenticate(login, password, client string) (*User, error) {
-	return s.AuthenticateDevice(login, password, client, "")
-}
-
-// AuthenticateDevice is Authenticate from a browser that sent the device
-// cookie device (devices.go). When the cookie is one the account login names
-// was given, failures count against that browser's own allowance instead of
-// the account's sign-in allowance and the client's.
-func (s *Store) AuthenticateDevice(login, password, client, device string) (*User, error) {
-	login = strings.TrimSpace(login)
-	bad := core.Unauthorized("invalid email, user name or password")
-	if len(login) > maxLoginLen || login == "" {
-		return nil, bad
-	}
-	detail := map[string]any{"client": client}
-	scope := scopeSignIn
-	var ca *attempt
-	dev, err := s.trustedDevice(login, device)
+	u, scope, err := s.AuthenticateWith(login, password, client, nil)
 	if err != nil {
 		return nil, err
 	}
-	if dev != 0 {
-		scope = scopeDevice(dev)
-		detail["trusted_browser"] = true
-	} else {
+	return u, s.ClearFailures(u, scope)
+}
+
+// AuthenticateWith is Authenticate for a server with more steps to its
+// sign-in than the password, and allowances of its own.
+//
+// It does not clear the failures counted so far: the caller does, with
+// ClearFailures and the scope returned, once the whole sign-in is complete.
+// A password that is right must not buy more guesses at the step after it.
+//
+// allowance, if not nil, is asked about the account login names before
+// anything is counted. It may name an allowance of the caller's own (a scope
+// other than ScopeSignIn and ScopeSession): failures then count against
+// that, with its own MaxFailures, instead of the account's sign-in allowance
+// and the client's. A server gives one to a browser the account has signed
+// in from before, so that strangers who lock the account's sign-in form do
+// not lock its own user out. "" keeps the usual allowances.
+func (s *Store) AuthenticateWith(login, password, client string, allowance func(u *User) (string, error)) (*User, string, error) {
+	login = strings.TrimSpace(login)
+	bad := core.Unauthorized("invalid email, user name or password")
+	if len(login) > maxLoginLen || login == "" {
+		return nil, "", bad
+	}
+	col, key := "username = ?", login
+	if strings.Contains(login, "@") {
+		col, key = "email_key = ? AND email_key != ''", emailKey(login)
+	}
+	detail := map[string]any{"client": client}
+	scope := ScopeSignIn
+	if allowance != nil {
+		named, err := scanUser(s.db.QueryRow("SELECT "+userCols+" FROM users WHERE "+col, key))
+		if err != nil && !isNotFound(err) {
+			return nil, "", err
+		}
+		if err == nil {
+			own, err := allowance(named)
+			if err != nil {
+				return nil, "", err
+			}
+			if own == ScopeSession {
+				return nil, "", fmt.Errorf("store: %q is not an allowance for a sign-in", own)
+			}
+			if own != "" && own != ScopeSignIn {
+				scope = own
+				detail["allowance"] = own
+			}
+		}
+	}
+	var ca *attempt
+	if scope == ScopeSignIn {
+		var err error
 		if ca, err = s.clientAttempt(client); err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		defer ca.done()
-	}
-	q := "SELECT id, username, password_hash, active FROM users WHERE username = ?"
-	key := login
-	if strings.Contains(login, "@") {
-		q, key = "SELECT id, username, password_hash, active FROM users WHERE email_key = ? AND email_key != ''", emailKey(login)
 	}
 	var id int64
 	var name, ph string
 	var active bool
-	switch err := s.db.QueryRow(q, key).Scan(&id, &name, &ph, &active); {
+	switch err := s.db.QueryRow("SELECT id, username, password_hash, active FROM users WHERE "+col, key).Scan(&id, &name, &ph, &active); {
 	case errors.Is(err, sql.ErrNoRows):
 		// No such account: the same work, audit events and answers as a
 		// wrong password, so they do not reveal which names exist. Names
@@ -955,56 +982,45 @@ func (s *Store) AuthenticateDevice(login, password, client, device string) (*Use
 			err = tooManyAttempts()
 		}
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		defer na.done()
 		checkPassword(s.dummy, password)
 		if err := s.nameFailure(name, na, detail, ca.fail()); err != nil {
-			return nil, err
+			return nil, "", err
 		}
-		return nil, bad
+		return nil, "", bad
 	case err != nil:
-		return nil, err
+		return nil, "", err
 	}
 	release, locked, err := s.accountAttempt(id, scope)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if locked {
-		return nil, tooManyAttempts()
+		return nil, "", tooManyAttempts()
 	}
 	defer release()
 	if ok := checkPassword(ph, password); !ok || !active {
 		if err := s.accountFailure(id, name, scope, System, "auth.failure", detail, ca.fail()); err != nil {
-			return nil, err
+			return nil, "", err
 		}
-		return nil, bad
+		return nil, "", bad
 	}
 	if s.passwordChecked != nil {
 		s.passwordChecked()
 	}
 	u, err := s.UserByName(name)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	u.signedInWith = ph
-	// With two-factor sign-in on, the allowance is reset only once the code
-	// is right too, so re-entering a known password cannot buy more guesses.
-	// A trusted browser's success resets that browser's allowance only, so
-	// it cannot lift a lockout that strangers caused at the sign-in form.
-	if on, err := s.twoFactorOn(u); err != nil {
-		return nil, err
-	} else if !on {
-		if err := s.clearAccountFailures(id, scope); err != nil {
-			return nil, err
-		}
-	}
-	return u, nil
+	return u, scope, nil
 }
 
 // sessionAttempt reserves an in-session password check by u (throttle.go).
 func (s *Store) sessionAttempt(u *User) (release func(), err error) {
-	release, locked, err := s.accountAttempt(u.ID, scopeSession)
+	release, locked, err := s.accountAttempt(u.ID, ScopeSession)
 	if err == nil && locked {
 		err = core.Unauthorized("too many failed attempts; try again in %d minutes", int(FailureWindow.Minutes()))
 	}
@@ -1014,7 +1030,7 @@ func (s *Store) sessionAttempt(u *User) (release func(), err error) {
 // passwordFailure counts a failed in-session password check by u against
 // the throttle and records it in the audit trail as action.
 func (s *Store) passwordFailure(u *User, action, reason string) error {
-	return s.accountFailure(u.ID, u.Username, scopeSession, u, action, map[string]any{"reason": reason}, nil)
+	return s.accountFailure(u.ID, u.Username, ScopeSession, u, action, map[string]any{"reason": reason}, nil)
 }
 
 // confirmPassword checks the signed-in user's password before a change to
@@ -1022,6 +1038,17 @@ func (s *Store) passwordFailure(u *User, action, reason string) error {
 // the change's transaction must pass it to samePassword, so that a password
 // changed or reset during the check does not let the change through.
 func (s *Store) confirmPassword(u *User, password string) (string, error) {
+	ph, err := s.passwordOf(u, password)
+	if err != nil {
+		return "", err
+	}
+	return ph, s.clearAccountFailures(u.ID, ScopeSession)
+}
+
+// passwordOf checks the signed-in user's password, counting a wrong one
+// against their session allowance, and returns the hash it checked against.
+// It leaves earlier failures on the count.
+func (s *Store) passwordOf(u *User, password string) (string, error) {
 	release, err := s.sessionAttempt(u)
 	if err != nil {
 		return "", err
@@ -1041,7 +1068,7 @@ func (s *Store) confirmPassword(u *User, password string) (string, error) {
 	if s.passwordChecked != nil {
 		s.passwordChecked()
 	}
-	return ph, s.clearAccountFailures(u.ID, scopeSession)
+	return ph, nil
 }
 
 // reauthenticate executes the signing ceremony (Part 11 §11.200(a)): the
@@ -1072,7 +1099,7 @@ func (s *Store) reauthenticate(u *User, username, password string) error {
 	if !checkPassword(ph, password) {
 		return signatureFailure("password is incorrect")
 	}
-	return s.clearAccountFailures(u.ID, scopeSession)
+	return s.clearAccountFailures(u.ID, ScopeSession)
 }
 
 // SetPassword changes the signed-in user's password after checking the
@@ -1107,11 +1134,7 @@ func (s *Store) SetPassword(u *User, current, next, keep string) error {
 		if _, err := t.Exec("DELETE FROM tokens WHERE user_id = ? AND token_hash != ?", u.ID, core.HashBytes([]byte(keep))); err != nil {
 			return err
 		}
-		if err := forgetDevices(t, u.ID); err != nil {
-			return err
-		}
-		// A change asked for with the old password may not be the user's.
-		if err := dropEmailChange(t, u, u, "password changed"); err != nil {
+		if err := s.accountChanged(t, u, u, PasswordChanged); err != nil {
 			return err
 		}
 		return appendAudit(t, u, "user.password", u.Username, map[string]any{})
@@ -1119,54 +1142,70 @@ func (s *Store) SetPassword(u *User, current, next, keep string) error {
 }
 
 // IssueToken creates a session token for a user and returns it (shown once).
+// A user bound to a password (see Authenticate) gets none once that password
+// has been changed or reset.
 func (s *Store) IssueToken(u *User, label string, ttl time.Duration) (string, error) {
 	return s.issueToken(u, label, nil, time.Now().UTC().Add(ttl), map[string]any{"label": label})
 }
 
 // issueToken creates a token; with key, one that the key's deletion revokes.
 func (s *Store) issueToken(u *User, label string, key *SSHKey, exp time.Time, detail map[string]any) (string, error) {
+	var tok string
+	err := s.tx(func(t *sql.Tx) (err error) {
+		tok, err = newToken(t, u, label, key, exp, 0, detail)
+		return err
+	})
+	return tok, err
+}
+
+// newToken creates a token for u within t: with key, one that the key's
+// deletion revokes; with origin, one that Tx.RevokeTokensFrom ends.
+func newToken(t *sql.Tx, u *User, label string, key *SSHKey, exp time.Time, origin int64, detail map[string]any) (string, error) {
 	raw := make([]byte, 32)
 	if _, err := rand.Read(raw); err != nil {
 		return "", err
 	}
 	tok := "wlw_" + hex.EncodeToString(raw)
-	err := s.tx(func(t *sql.Tx) error {
-		// A password sign-in: the password must not have been changed or
-		// reset since it was checked; an external one: the account must
-		// still be connected.
-		if err := stillSignedIn(t, u); err != nil {
-			return err
+	// The password must not have been changed or reset since it was checked.
+	if err := stillSignedIn(t, u); err != nil {
+		return "", err
+	}
+	var keyID int64
+	if key != nil {
+		// The key may have been deleted since it signed in: then no token.
+		keyID = key.ID
+		res, err := t.Exec("UPDATE ssh_keys SET last_used_at = ? WHERE id = ? AND user_id = ? AND fingerprint = ?",
+			core.Now(), key.ID, u.ID, key.Fingerprint)
+		if err != nil {
+			return "", err
 		}
-		if u.signedInVia != 0 {
-			if err := externalSession(t, u); err != nil {
-				return err
-			}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return "", core.Unauthorized("this SSH key has been deleted")
 		}
-		var keyID int64
-		if key != nil {
-			// The key may have been deleted since it signed in: then no token.
-			keyID = key.ID
-			res, err := t.Exec("UPDATE ssh_keys SET last_used_at = ? WHERE id = ? AND user_id = ? AND fingerprint = ?",
-				core.Now(), key.ID, u.ID, key.Fingerprint)
-			if err != nil {
-				return err
-			}
-			if n, _ := res.RowsAffected(); n == 0 {
-				return core.Unauthorized("this SSH key has been deleted")
-			}
-		}
-		// Expired tokens are never accepted; clear them out while here.
-		if _, err := t.Exec("DELETE FROM tokens WHERE expires_at <= ?", core.Now()); err != nil {
-			return err
-		}
-		if _, err := t.Exec("INSERT INTO tokens(token_hash, user_id, label, created_at, expires_at, key_id, external_id) VALUES (?,?,?,?,?,?,?)",
-			core.HashBytes([]byte(tok)), u.ID, label, core.Now(), exp.Format("2006-01-02T15:04:05.000Z"), keyID, u.signedInVia); err != nil {
-			return err
-		}
-		return appendAudit(t, u, "token.issue", u.Username, detail)
-	})
-	return tok, err
+	}
+	// Expired tokens are never accepted; clear them out while here.
+	if _, err := t.Exec("DELETE FROM tokens WHERE expires_at <= ?", core.Now()); err != nil {
+		return "", err
+	}
+	if _, err := t.Exec("INSERT INTO tokens(token_hash, user_id, label, created_at, expires_at, key_id, external_id) VALUES (?,?,?,?,?,?,?)",
+		core.HashBytes([]byte(tok)), u.ID, label, core.Now(), exp.Format("2006-01-02T15:04:05.000Z"), keyID, origin); err != nil {
+		return "", err
+	}
+	return tok, appendAudit(t, u, "token.issue", u.Username, detail)
 }
+
+// stillSignedIn fails with ErrSignInExpired, within t, if u is bound to a
+// password that is no longer the account's.
+func stillSignedIn(t querier, u *User) error {
+	if u.signedInWith == "" {
+		return nil
+	}
+	return samePassword(t, u.ID, u.signedInWith)
+}
+
+// ErrSignInExpired means a sign-in was overtaken: the password it checked
+// has been changed or reset since. Sign in again from the start.
+var ErrSignInExpired = core.Unauthorized("your sign-in has expired; enter your password again")
 
 // RevokeToken deletes a token (logout).
 func (s *Store) RevokeToken(tok string) error {

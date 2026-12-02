@@ -40,7 +40,7 @@ func TestResetDuringSignIn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tok, err := f.s.IssueToken(u, "grove-web", TokenTTLWeb)
+	tok, err := f.s.IssueToken(u, "grove-web", webTTL)
 	if err != ErrSignInExpired {
 		t.Fatalf("session issued for the old password: %v", err)
 	}
@@ -52,77 +52,8 @@ func TestResetDuringSignIn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.s.IssueToken(u, "grove-web", TokenTTLWeb); err != nil {
+	if _, err := f.s.IssueToken(u, "grove-web", webTTL); err != nil {
 		t.Fatal(err)
-	}
-}
-
-// TestResetDuringTwoFactorSignIn: a reset landing during the password check
-// of a sign-in with two-factor on ends that sign-in, even with a right code.
-func TestResetDuringTwoFactorSignIn(t *testing.T) {
-	f := setup(t)
-	_, codes := f.enable2FA(f.alice)
-	f.resetAliceAfterCheck()
-	u, err := f.s.Authenticate("alice", pw, "192.0.2.1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	tk, err := f.s.BeginSecondFactor(u)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.s.CompleteSecondFactor(tk, Factor{Code: codes[0]}, "192.0.2.1"); err != ErrSignInExpired {
-		t.Fatalf("old password's sign-in completed: %v", err)
-	}
-}
-
-// TestResetDuringSecondFactor: a reset landing while a code is being checked
-// ends the sign-in without using the code up.
-func TestResetDuringSecondFactor(t *testing.T) {
-	f := setup(t)
-	_, codes := f.enable2FA(f.alice)
-	u, err := f.s.Authenticate("alice", pw, "192.0.2.1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	tk, err := f.s.BeginSecondFactor(u)
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.resetAliceAfterCheck()
-	if _, err := f.s.CompleteSecondFactor(tk, Factor{Code: codes[0]}, "192.0.2.1"); err != ErrSignInExpired {
-		t.Fatalf("old password's sign-in completed: %v", err)
-	}
-	if st, _ := f.s.TwoFactorStatus(f.alice); st.RecoveryCodes != RecoveryCodes {
-		t.Fatal("a recovery code was spent on a sign-in that was refused")
-	}
-	if _, kept := f.s.pending[tk]; kept {
-		t.Fatal("ticket kept")
-	}
-}
-
-// TestResetAfterSecondFactor: a reset landing between a right code and the
-// session being issued still stops the session.
-func TestResetAfterSecondFactor(t *testing.T) {
-	f := setup(t)
-	_, codes := f.enable2FA(f.alice)
-	u, err := f.s.Authenticate("alice", pw, "192.0.2.1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	tk, err := f.s.BeginSecondFactor(u)
-	if err != nil {
-		t.Fatal(err)
-	}
-	u, err = f.s.CompleteSecondFactor(tk, Factor{Code: codes[0]}, "192.0.2.1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := f.s.ResetPassword(f.admin, "alice", resetTo); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.s.IssueToken(u, "grove-web", TokenTTLWeb); err != ErrSignInExpired {
-		t.Fatalf("session issued for the old password: %v", err)
 	}
 }
 
@@ -167,16 +98,30 @@ func TestConcurrentPasswordChanges(t *testing.T) {
 	}
 }
 
-// TestResetDuringEmailChange: a reset ends pending email changes, including
-// one asked for with the old password while the reset landed.
-func TestResetDuringEmailChange(t *testing.T) {
+// TestResetDuringConfirmedChange: a change that a server built on Willow
+// makes on the strength of a password check is refused in its own
+// transaction when a reset landed during the check.
+func TestResetDuringConfirmedChange(t *testing.T) {
 	f := setup(t)
 	f.resetAliceAfterCheck()
-	if _, _, err := f.s.RequestEmailChange(f.alice, pw, "mallory@example.org"); err == nil {
-		t.Fatal("email change asked for with the replaced password")
+	u, err := f.s.ConfirmPassword(f.alice, pw)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if ch, _ := f.s.PendingEmailChange(f.alice); ch != nil {
-		t.Fatalf("pending change survived the reset: %+v", ch)
+	err = f.s.Update(func(t *Tx) error {
+		if err := t.StillSignedIn(u); err != nil {
+			return err
+		}
+		return t.Audit(u, "test.change", u.Username, map[string]any{})
+	})
+	if err != ErrSignInExpired {
+		t.Fatalf("a change confirmed with the replaced password: %v", err)
+	}
+	if got := f.actions("alice"); contains(got, "test.change") {
+		t.Fatalf("audit records a change that did not happen: %v", got)
+	}
+	if _, err := f.s.Current(u); err != ErrSignInExpired {
+		t.Fatalf("Current of a user bound to the replaced password: %v", err)
 	}
 }
 

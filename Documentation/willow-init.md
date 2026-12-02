@@ -19,10 +19,7 @@ administrator's password twice (or reads it from the first line of standard inpu
 is not a terminal) before it creates anything. Refuses to run if _&lt;dir&gt;_ already holds
 a repository.
 
-Also makes Willow's secret key, which encrypts two-factor secrets, in `secret.key` in
-_&lt;dir&gt;_, or in the file `--secret-key` names ([willow(1)](/docs/willow)). Back it up
-apart from the database ([willowaccess(7)](/docs/willowaccess)). A directory `init` makes,
-the database and the objects are readable by their owner only.
+A directory `init` makes, the database and the objects are readable by their owner only.
 
 The full name is printed on every electronic signature the user makes, so use the person's
 legal name.

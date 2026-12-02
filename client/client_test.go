@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ryanbarlow97/willow/api"
 	"github.com/ryanbarlow97/willow/store"
@@ -18,7 +19,7 @@ const pw = "e2e-password-1"
 func newWorkspace(t *testing.T, s *store.Store, srv *httptest.Server, u, root string) *Workspace {
 	t.Helper()
 	usr, _ := s.UserByName(u)
-	tok, err := s.IssueToken(usr, "test", store.TokenTTLWeb)
+	tok, err := s.IssueToken(usr, "test", 12*time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}

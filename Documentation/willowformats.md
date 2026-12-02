@@ -21,13 +21,9 @@ the SHA-256 of their uncompressed bytes, under a two-level fan-out (`objects/ab/
 A blob is written to a temporary file, flushed to disk, renamed into place and its directory
 flushed, before any database row may refer to it.
 
-`secret.key` (or the file `--secret-key` names) holds Willow's secret key: 32 random bytes,
-base64-encoded. Two-factor secrets are stored as `aead1:` and the base64 (no padding) of a
-12-byte nonce followed by AES-256-GCM ciphertext and tag, under the key
-HKDF-SHA256(secret key, info `willow two-factor secrets v1`), with associated data
-`willow-two-factor:<user id>`. The `meta` row `secret_key_id` holds the first 8 bytes, in hex,
-of HMAC-SHA256(secret key, `willow secret key id`), so a wrong key is recognised without
-revealing the right one.
+A server built on Willow may keep tables of its own in `willow.db`, and files of its own
+beside it. The `meta` row `extension` then names that server, and `willow` leaves the
+repository to it ([willow(1)](/docs/willow)).
 
 ## CANONICAL ENCODING
 

@@ -29,13 +29,28 @@ type VerifyReport struct {
 	Signatures int      `json:"signatures"`
 	Reviews    int      `json:"reviews"`
 	Outputs    int      `json:"outputs"`
-	TwoFactor  int      `json:"two_factor_secrets"`
 	Head       Anchor   `json:"head"`
 	Problems   []string `json:"problems"`
+	// Extension is what the repository's extension checked (Extension.Verify).
+	Extension []Counted `json:"extension,omitempty"`
+}
+
+// Counted is how many of something a verification checked.
+type Counted struct {
+	What string `json:"what"` // in the plural: "two-factor secrets"
+	N    int    `json:"n"`
 }
 
 func (r *VerifyReport) fail(f string, a ...any) {
 	r.Problems = append(r.Problems, fmt.Sprintf(f, a...))
+}
+
+// Problem reports something an extension's Verify found wrong.
+func (r *VerifyReport) Problem(format string, a ...any) { r.fail(format, a...) }
+
+// Count reports how many of something an extension's Verify checked.
+func (r *VerifyReport) Count(what string, n int) {
+	r.Extension = append(r.Extension, Counted{what, n})
 }
 
 // Verify re-checks every integrity property Willow relies on, reading one
@@ -56,7 +71,8 @@ func (r *VerifyReport) fail(f string, a ...any) {
 //     dependencies) is exactly what its latest approval signed;
 //   - every output record against the digest in the audit chain, and every
 //     output log blob;
-//   - that every two-factor secret is encrypted and opens with the secret key.
+//   - what the repository's extension checks of its own tables
+//     (Extension.Verify).
 //
 // If anchors are given, both chains must still contain them.
 func (s *Store) Verify(anchors []Anchor) (*VerifyReport, error) {
@@ -66,6 +82,10 @@ func (s *Store) Verify(anchors []Anchor) (*VerifyReport, error) {
 }
 
 func (s *Store) verify(t *sql.Tx, anchors []Anchor, r *VerifyReport) error {
+	// What is verified is the repository this store may use, and all of it.
+	if err := s.admit(t); err != nil {
+		return err
+	}
 	blobOK := map[string]bool{}
 	checkBlob := func(h, where string) {
 		if h == "" {
@@ -566,26 +586,11 @@ func (s *Store) verify(t *sql.Tx, anchors []Anchor, r *VerifyReport) error {
 	}
 	r.Blobs = len(blobOK)
 
-	// ---- two-factor secrets: each must open with the secret key, for its own user
-	frows, err := t.Query("SELECT f.user_id, COALESCE(u.username, ''), f.secret FROM two_factor f LEFT JOIN users u ON u.id = f.user_id ORDER BY f.user_id")
-	if err != nil {
-		return err
-	}
-	for frows.Next() {
-		var id int64
-		var name, sealed string
-		if err := frows.Scan(&id, &name, &sealed); err != nil {
-			frows.Close()
+	// ---- what the extension keeps, in the same snapshot
+	if s.ext != nil && s.ext.Verify != nil {
+		if err := s.ext.Verify(t, r); err != nil {
 			return err
 		}
-		r.TwoFactor++
-		if _, err := s.openSecret(id, sealed); err != nil {
-			r.fail("%s: %v", name, err)
-		}
-	}
-	frows.Close()
-	if err := frows.Err(); err != nil {
-		return err
 	}
 
 	// ---- anchors

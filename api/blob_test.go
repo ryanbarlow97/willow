@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ryanbarlow97/willow/core"
 	"github.com/ryanbarlow97/willow/store"
@@ -73,7 +74,7 @@ func TestFilesAreNotHeldInMemory(t *testing.T) {
 	}
 	defer s.Close()
 	u, _ := s.CreateUser(nil, "alice", "Alice", "alice@example.org", "a-password", store.RoleProgrammer)
-	tok, _ := s.IssueToken(u, "test", store.TokenTTLWeb)
+	tok, _ := s.IssueToken(u, "test", 12*time.Hour)
 	h := (&Server{Store: s}).Handler()
 
 	const size = 48 << 20
@@ -180,7 +181,7 @@ func TestUploadStopsAtTheLimit(t *testing.T) {
 	}
 	defer s.Close()
 	u, _ := s.CreateUser(nil, "alice", "Alice", "alice@example.org", "a-password", store.RoleProgrammer)
-	tok, _ := s.IssueToken(u, "test", store.TokenTTLWeb)
+	tok, _ := s.IssueToken(u, "test", 12*time.Hour)
 	h := (&Server{Store: s}).Handler()
 	put := func(size int64) (string, *httptest.ResponseRecorder) {
 		sum := sha256.New()

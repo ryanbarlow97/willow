@@ -1,0 +1,611 @@
+package store
+
+import (
+	"database/sql"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// notes is an extension as a server built on Willow has one: a table of its
+// own (one note per user), which it clears, with an audit event, when the
+// user's password changes. It records what AccountChanged was told.
+type notes struct {
+	told []string
+	fail error // what AccountChanged answers, when set
+}
+
+func (n *notes) extension() *Extension {
+	return &Extension{
+		Name:   "notes",
+		Tables: []string{"notes"},
+		Init: func(t *Tx) error {
+			_, err := t.Exec("CREATE TABLE IF NOT EXISTS notes (user_id INTEGER PRIMARY KEY REFERENCES users(id), note TEXT NOT NULL)")
+			return err
+		},
+		AccountChanged: func(t *Tx, by, u *User, what AccountChange) error {
+			n.told = append(n.told, by.Username+" "+u.Username+" "+[]string{"", "changed", "reset", "deactivated", "email"}[what])
+			if n.fail != nil {
+				return n.fail
+			}
+			res, err := t.Exec("DELETE FROM notes WHERE user_id = ?", u.ID)
+			if err != nil {
+				return err
+			}
+			if gone, _ := res.RowsAffected(); gone > 0 {
+				return t.Audit(by, "notes.drop", u.Username, map[string]any{})
+			}
+			return nil
+		},
+		Verify: func(q Querier, r *VerifyReport) error {
+			var all, orphans int
+			if err := q.QueryRow("SELECT COUNT(*), COALESCE(SUM(u.id IS NULL), 0) FROM notes n LEFT JOIN users u ON u.id = n.user_id").Scan(&all, &orphans); err != nil {
+				return err
+			}
+			r.Count("notes", all)
+			if orphans > 0 {
+				r.Problem("%d notes belong to no user", orphans)
+			}
+			return nil
+		},
+	}
+}
+
+// setupWith is setup for a repository opened with an extension.
+func setupWith(t *testing.T, e *Extension) *fixture {
+	t.Helper()
+	dir := t.TempDir()
+	s, err := Open(dir, WithExtension(e))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	f := &fixture{t: t, s: s}
+	mk := func(name, role string) *User {
+		u, err := s.CreateUser(nil, name, strings.ToUpper(name[:1])+name[1:]+" Example", name+"@example.org", pw, role)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return u
+	}
+	f.admin, f.alice, f.bob, f.carol, f.vic = mk("admin", RoleAdmin), mk("alice", RoleProgrammer), mk("bob", RoleProgrammer), mk("carol", RoleProgrammer), mk("vic", RoleViewer)
+	return f
+}
+
+func (f *fixture) note(u *User, text string) {
+	f.t.Helper()
+	err := f.s.Update(func(t *Tx) error {
+		_, err := t.Exec("INSERT INTO notes(user_id, note) VALUES (?, ?) ON CONFLICT(user_id) DO UPDATE SET note = excluded.note", u.ID, text)
+		return err
+	})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+func (f *fixture) noteOf(u *User) string {
+	var text string
+	err := f.s.Reader().QueryRow("SELECT note FROM notes WHERE user_id = ?", u.ID).Scan(&text)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		f.t.Fatal(err)
+	}
+	return text
+}
+
+// rawDB opens the repository's database as another program would.
+func rawDB(t *testing.T, dir string) *sql.DB {
+	t.Helper()
+	db, err := sql.Open("sqlite", "file:"+dsnPath(filepath.Join(dir, "willow.db"))+"?_pragma=busy_timeout(10000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	return db
+}
+
+// TestAccountChangedRunsInTheTransaction: what the extension does when an
+// account changes commits with the change and its audit event, by the same
+// actor, and fails it when it fails.
+func TestAccountChangedRunsInTheTransaction(t *testing.T) {
+	n := &notes{}
+	f := setupWith(t, n.extension())
+	f.note(f.alice, "one")
+	keep, _ := f.s.IssueToken(f.alice, "here", webTTL)
+	if err := f.s.SetPassword(f.alice, pw, "alice's new passphrase", keep); err != nil {
+		t.Fatal(err)
+	}
+	if f.noteOf(f.alice) != "" {
+		t.Fatal("the note survived a password change")
+	}
+	if got := f.actions("alice"); strings.Join(got[len(got)-2:], " ") != "notes.drop user.password" {
+		t.Fatalf("audit after a password change: %v", got)
+	}
+
+	f.note(f.alice, "two")
+	if err := f.s.ResetPassword(f.admin, "alice", "a reset passphrase"); err != nil {
+		t.Fatal(err)
+	}
+	evs, _ := f.s.Audit(AuditQuery{Target: "alice", Limit: 2})
+	if f.noteOf(f.alice) != "" || evs[1].Action != "notes.drop" || evs[1].Username != "admin" || evs[0].Action != "user.password_reset" {
+		t.Fatalf("after a reset: note %q, audit %+v", f.noteOf(f.alice), evs)
+	}
+
+	f.note(f.bob, "three")
+	if err := f.s.SetEmail(f.admin, "bob", "robert@example.org"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.s.SetOwnEmail(f.admin, pw, "root@example.org"); err != nil {
+		t.Fatal(err)
+	}
+	f.note(f.carol, "four")
+	if err := f.s.SetUserActive(f.admin, "carol", false); err != nil {
+		t.Fatal(err)
+	}
+	// Reactivating changes nothing an extension keeps.
+	if err := f.s.SetUserActive(f.admin, "carol", true); err != nil {
+		t.Fatal(err)
+	}
+	want := "alice alice changed, admin alice reset, admin bob email, admin admin email, admin carol deactivated"
+	if got := strings.Join(n.told, ", "); got != want {
+		t.Fatalf("AccountChanged was told:\n%s\nwant:\n%s", got, want)
+	}
+
+	// A hook that fails, fails the change: nothing of it is kept.
+	n.fail = errors.New("the extension could not")
+	before := len(f.actions("bob"))
+	tok, _ := f.s.IssueToken(f.bob, "here", webTTL)
+	if err := f.s.ResetPassword(f.admin, "bob", "a reset passphrase"); err != n.fail {
+		t.Fatalf("reset with a failing hook: %v", err)
+	}
+	if err := f.s.SetPassword(f.bob, pw, "bob's new passphrase", tok); err != n.fail {
+		t.Fatalf("change with a failing hook: %v", err)
+	}
+	if err := f.s.SetUserActive(f.admin, "bob", false); err != n.fail {
+		t.Fatalf("deactivation with a failing hook: %v", err)
+	}
+	if err := f.s.SetEmail(f.admin, "bob", "bobby@example.org"); err != n.fail {
+		t.Fatalf("email with a failing hook: %v", err)
+	}
+	if _, err := f.s.Authenticate("robert@example.org", pw, "192.0.2.1"); err != nil {
+		t.Fatalf("the password, address or account changed although the hook failed: %v", err)
+	}
+	if _, err := f.s.UserForToken(tok); err != nil {
+		t.Fatal("a session ended although the hook failed")
+	}
+	if got := f.actions("bob"); len(got) != before+1 || got[len(got)-1] != "token.issue" {
+		t.Fatalf("audit records changes that did not happen: %v", got[before:])
+	}
+	n.fail = nil
+	if rep, err := f.s.Verify(nil); err != nil || len(rep.Problems) > 0 {
+		t.Fatalf("verify: %v %v", err, rep)
+	}
+}
+
+// TestRepositoryIsItsExtensions: a repository that an extension has opened
+// is marked, and is then opened with that extension or not at all.
+func TestRepositoryIsItsExtensions(t *testing.T) {
+	n := &notes{}
+	dir := t.TempDir()
+	s, err := Open(dir, WithExtension(n.extension()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	for name, open := range map[string]func() (*Store, error){
+		"Open":         func() (*Store, error) { return Open(dir) },
+		"OpenExisting": func() (*Store, error) { return OpenExisting(dir, CommandName("willow")) },
+		"another extension": func() (*Store, error) {
+			return OpenExisting(dir, WithExtension(&Extension{Name: "other", Tables: []string{"notes"}}), CommandName("other"))
+		},
+	} {
+		s, err := open()
+		if err == nil {
+			s.Close()
+			t.Fatalf("%s opened a repository that notes runs", name)
+		}
+		if !strings.Contains(err.Error(), "run by notes: use 'notes <command>'") {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+	if s, err = OpenExisting(dir, WithExtension(n.extension())); err != nil {
+		t.Fatalf("its own extension: %v", err)
+	}
+	s.Close()
+
+	// Extensions that could not be told apart from Willow are refused.
+	for _, bad := range []*Extension{{Name: ""}, {Name: "Notes"}, {Name: "notes", Tables: []string{"users"}}, {Name: "notes", Tables: []string{"my notes"}}} {
+		if s, err := Open(t.TempDir(), WithExtension(bad)); err == nil {
+			s.Close()
+			t.Fatalf("extension %+v accepted", bad)
+		}
+	}
+}
+
+// firstRelease makes dir a repository as the first release left one that a
+// server had used for its sign-in: no mark, the tables Willow made then
+// for that server, and (when used) a row in one of them.
+func firstRelease(t *testing.T, dir string, used bool) {
+	t.Helper()
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := s.CreateUser(nil, "alice", "Alice Example", "alice@example.org", pw, RoleProgrammer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	db := rawDB(t, dir)
+	for _, q := range []string{
+		"CREATE TABLE trusted_devices (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL REFERENCES users(id), token_hash TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL, used_at INTEGER NOT NULL)",
+		"CREATE TABLE two_factor (user_id INTEGER PRIMARY KEY REFERENCES users(id), secret TEXT NOT NULL)",
+		"CREATE TABLE recovery_codes (user_id INTEGER NOT NULL REFERENCES users(id), code_hash TEXT NOT NULL)",
+		"CREATE TABLE security_keys (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL)",
+		"CREATE TABLE external_accounts (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL)",
+		"INSERT INTO meta(key, value) VALUES ('two_factor', '1'), ('security_keys', '1'), ('external_accounts', '1')",
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if used {
+		if _, err := db.Exec("INSERT INTO trusted_devices (user_id, token_hash, created_at, used_at) VALUES (?, 'h', 'then', 1)", u.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db.Close()
+}
+
+// TestFirstReleaseRepository: the first release had no mark, and made the
+// sign-in tables of a server built on Willow in every repository. Where
+// they are empty the repository is Willow's; where a server used them, a
+// store that does not keep them leaves the repository alone, and writes
+// nothing to it.
+func TestFirstReleaseRepository(t *testing.T) {
+	dir := t.TempDir()
+	firstRelease(t, dir, false)
+	s, err := OpenExisting(dir)
+	if err != nil {
+		t.Fatalf("a repository whose sign-in tables were never used: %v", err)
+	}
+	if err := s.ResetPassword(System, "alice", "a reset passphrase"); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+
+	dir = t.TempDir()
+	firstRelease(t, dir, true)
+	before, _ := os.ReadFile(filepath.Join(dir, "willow.db"))
+	if s, err := OpenExisting(dir); err == nil || !strings.Contains(err.Error(), "table trusted_devices") || !strings.Contains(err.Error(), "'willow' does not") {
+		if s != nil {
+			s.Close()
+		}
+		t.Fatalf("a repository a server used: %v", err)
+	}
+	var audit int
+	db := rawDB(t, dir)
+	db.QueryRow("SELECT COUNT(*) FROM audit").Scan(&audit)
+	var marks int
+	db.QueryRow("SELECT COUNT(*) FROM meta WHERE key = 'extension'").Scan(&marks)
+	db.Close()
+	if after, _ := os.ReadFile(filepath.Join(dir, "willow.db")); string(after) != string(before) || marks != 0 {
+		t.Fatal("the refused repository was written to")
+	}
+	// The server that keeps those tables opens it, and it is then marked.
+	server := &Extension{Name: "grove", Tables: []string{"trusted_devices", "two_factor", "recovery_codes", "security_keys", "external_accounts"}}
+	if s, err = OpenExisting(dir, WithExtension(server)); err != nil {
+		t.Fatalf("its server: %v", err)
+	}
+	s.Close()
+	if s, err := OpenExisting(dir); err == nil || !strings.Contains(err.Error(), "run by grove") {
+		if s != nil {
+			s.Close()
+		}
+		t.Fatalf("after its server opened it: %v", err)
+	}
+	// A server that does not keep one of the tables in use is refused too.
+	dir = t.TempDir()
+	firstRelease(t, dir, true)
+	if s, err := OpenExisting(dir, WithExtension(&Extension{Name: "grove", Tables: []string{"two_factor"}})); err == nil {
+		s.Close()
+		t.Fatal("a server opened a repository with rows in a table it does not keep")
+	}
+}
+
+// TestLegacyTablesStayRequired: a repository marked as having had the
+// two-factor tables, the security keys or the linked accounts is refused
+// without them, whoever made them; one from before them is complete.
+func TestLegacyTablesStayRequired(t *testing.T) {
+	for _, c := range []struct {
+		drop, unmark []string
+		missing      string
+	}{
+		{[]string{"two_factor"}, nil, "two_factor"},
+		{[]string{"recovery_codes"}, []string{"two_factor"}, "recovery_codes"}, // its pair survives
+		{[]string{"two_factor", "recovery_codes"}, nil, "recovery_codes, two_factor"},
+		{[]string{"security_keys"}, nil, "security_keys"},
+		{[]string{"external_accounts"}, nil, "external_accounts"},
+		{[]string{"two_factor", "recovery_codes"}, []string{"two_factor"}, ""},
+		{[]string{"security_keys", "external_accounts"}, []string{"security_keys", "external_accounts"}, ""},
+		{[]string{"trusted_devices"}, nil, ""}, // never required
+	} {
+		dir := t.TempDir()
+		firstRelease(t, dir, false)
+		db := rawDB(t, dir)
+		for _, tbl := range c.drop {
+			if _, err := db.Exec("DROP TABLE " + tbl); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, k := range c.unmark {
+			db.Exec("DELETE FROM meta WHERE key = ?", k)
+		}
+		db.Close()
+		s, err := OpenExisting(dir)
+		if s != nil {
+			s.Close()
+		}
+		switch {
+		case c.missing == "" && err != nil:
+			t.Errorf("without %v (marks %v removed): %v", c.drop, c.unmark, err)
+		case c.missing != "" && (err == nil || !strings.Contains(err.Error(), "missing tables: "+c.missing+")")):
+			t.Errorf("without %v: %v", c.drop, err)
+		}
+	}
+}
+
+// TestRepositoryTakenOverWhileOpen: a store that opened a repository before
+// a server made it its own changes no account in it afterwards, and neither
+// verifies nor copies it.
+func TestRepositoryTakenOverWhileOpen(t *testing.T) {
+	dir := t.TempDir()
+	firstRelease(t, dir, false)
+	plain, err := OpenExisting(dir) // as 'willow user set-password', waiting at its prompt
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer plain.Close()
+	admin, err := plain.CreateUser(nil, "admin", "Admin Example", "admin@example.org", pw, RoleAdmin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	alice, _ := plain.UserByName("alice")
+
+	n := &notes{}
+	server, err := OpenExisting(dir, WithExtension(n.extension()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	tok, err := server.IssueToken(alice, "web", webTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	refused := func(what string, err error) {
+		t.Helper()
+		if err == nil || !strings.Contains(err.Error(), "run by notes") {
+			t.Errorf("%s after the repository was taken over: %v", what, err)
+		}
+	}
+	refused("ResetPassword", plain.ResetPassword(System, "alice", "a reset passphrase"))
+	refused("SetPassword", plain.SetPassword(alice, pw, "alice's new passphrase", ""))
+	refused("SetUserActive", plain.SetUserActive(System, "alice", false))
+	refused("SetEmail", plain.SetEmail(System, "alice", "ali@example.org"))
+	refused("SetOwnEmail", plain.SetOwnEmail(admin, pw, "root@example.org"))
+	_, err = plain.Verify(nil)
+	refused("Verify", err)
+	out := filepath.Join(t.TempDir(), "copy")
+	_, _, err = plain.Backup(out)
+	refused("Backup", err)
+	if left, _ := os.ReadDir(out); len(left) != 0 {
+		t.Errorf("the refused backup left %v", left)
+	}
+	if u, err := server.Authenticate("alice@example.org", pw, "192.0.2.1"); err != nil || !u.Active {
+		t.Fatalf("the account changed: %v", err)
+	}
+	if _, err := server.UserForToken(tok); err != nil {
+		t.Fatal("a refused change ended a session")
+	}
+	// The server itself goes on as before.
+	if err := server.ResetPassword(System, "alice", "a reset passphrase"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := server.Backup(filepath.Join(t.TempDir(), "copy")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestVerifyAsksTheExtension: the extension's check reads the snapshot the
+// rest of the verification reads, and its counts and problems are reported.
+func TestVerifyAsksTheExtension(t *testing.T) {
+	n := &notes{}
+	f := setupWith(t, n.extension())
+	f.note(f.alice, "one")
+	f.note(f.bob, "two")
+	rep, err := f.s.Verify(nil)
+	if err != nil || len(rep.Problems) > 0 || len(rep.Extension) != 1 || rep.Extension[0] != (Counted{"notes", 2}) {
+		t.Fatalf("verify: %+v %v", rep, err)
+	}
+	db := rawDB(t, f.s.Dir())
+	if _, err := db.Exec("PRAGMA foreign_keys = OFF; INSERT INTO notes(user_id, note) VALUES (999, 'whose?')"); err != nil {
+		t.Fatal(err)
+	}
+	rep, err = f.s.Verify(nil)
+	if err != nil || len(rep.Problems) != 1 || rep.Problems[0] != "1 notes belong to no user" {
+		t.Fatalf("verify: %+v %v", rep, err)
+	}
+}
+
+// TestUpdateCommitsTogether: an extension's statements, its audit event and
+// what it asks of Willow commit together or not at all, and its reads go
+// through a connection that cannot write.
+func TestUpdateCommitsTogether(t *testing.T) {
+	n := &notes{}
+	f := setupWith(t, n.extension())
+	boom := errors.New("refused after all")
+	var tok string
+	err := f.s.Update(func(t *Tx) (err error) {
+		if _, err := t.Exec("INSERT INTO notes(user_id, note) VALUES (?, 'x')", f.alice.ID); err != nil {
+			return err
+		}
+		if err := t.Audit(f.alice, "notes.write", "alice", map[string]any{}); err != nil {
+			return err
+		}
+		if tok, err = t.IssueToken(f.alice, "web", webTTL, 7); err != nil {
+			return err
+		}
+		return boom
+	})
+	if err != boom {
+		t.Fatal(err)
+	}
+	if _, err := f.s.UserForToken(tok); err == nil || f.noteOf(f.alice) != "" || contains(f.actions("alice"), "notes.write") || contains(f.actions("alice"), "token.issue") {
+		t.Fatal("part of a failed update was kept")
+	}
+	if _, err := f.s.Reader().Query("DELETE FROM users"); err == nil {
+		t.Fatal("the read-only connection wrote")
+	}
+	if us, _ := f.s.Users(); len(us) != 5 {
+		t.Fatalf("%d users", len(us))
+	}
+	if u, err := f.s.Reader().Query("SELECT 1"); err != nil {
+		t.Fatal(err)
+	} else {
+		u.Close()
+	}
+	err = f.s.Update(func(t *Tx) error {
+		u, err := t.User(f.alice.ID)
+		if err != nil || u.Username != "alice" || !u.Active {
+			f.t.Errorf("Tx.User = %+v, %v", u, err)
+		}
+		if _, err := t.User(999); code(err) != "not_found" {
+			f.t.Errorf("Tx.User of nobody: %v", err)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestTokensOfAnOrigin: a server ends together the sessions that came
+// through one of its account links, and the browser sessions of a user who
+// has just turned a second factor on, leaving wlw's.
+func TestTokensOfAnOrigin(t *testing.T) {
+	f := setup(t)
+	issue := func(u *User, origin int64) string {
+		t.Helper()
+		var tok string
+		err := f.s.Update(func(t *Tx) (err error) {
+			tok, err = t.IssueToken(u, "web", webTTL, origin)
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tok
+	}
+	alive := func(tok string) bool { _, err := f.s.UserForToken(tok); return err == nil }
+	plain, linked, linked2, other := issue(f.alice, 0), issue(f.alice, 7), issue(f.alice, 7), issue(f.bob, 8)
+	key := newSigner(t)
+	f.s.AddSSHKey(f.alice, f.alice, "Laptop", pubLine(key))
+	u, k, err := f.sshLogin(key, "h", "h")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wlw, _, _ := f.s.IssueKeyToken(u, k, "wlw@laptop")
+
+	var ended int64
+	if err := f.s.Update(func(t *Tx) (err error) { ended, err = t.RevokeTokensFrom(7); return err }); err != nil || ended != 2 {
+		t.Fatalf("RevokeTokensFrom: %d, %v", ended, err)
+	}
+	if alive(linked) || alive(linked2) || !alive(plain) || !alive(other) || !alive(wlw) {
+		t.Fatal("RevokeTokensFrom ended the wrong sessions")
+	}
+	if err := f.s.Update(func(t *Tx) error { _, err := t.RevokeTokensFrom(0); return err }); err == nil {
+		t.Fatal("RevokeTokensFrom(0) would end every session that came through no link")
+	}
+	if !alive(plain) {
+		t.Fatal("RevokeTokensFrom(0) ended sessions")
+	}
+	keep := issue(f.alice, 0)
+	if err := f.s.Update(func(t *Tx) error { return t.RevokeIssuedTokens(f.alice, keep) }); err != nil {
+		t.Fatal(err)
+	}
+	if alive(plain) || !alive(keep) || !alive(wlw) || !alive(other) {
+		t.Fatal("RevokeIssuedTokens ended the wrong sessions")
+	}
+
+	// No token for a user deactivated, or whose password changed, since.
+	bound, _, err := f.s.AuthenticateWith("bob", pw, "192.0.2.1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.s.SetUserActive(f.admin, "carol", false)
+	if err := f.s.Update(func(t *Tx) error { _, err := t.IssueToken(f.carol, "web", webTTL, 0); return err }); err != ErrSignInExpired {
+		t.Fatalf("a token for a deactivated user: %v", err)
+	}
+	if err := f.s.ResetPassword(f.admin, "bob", "a reset passphrase"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.s.Update(func(t *Tx) error { _, err := t.IssueToken(bound, "web", webTTL, 0); return err }); err != ErrSignInExpired {
+		t.Fatalf("a token for the replaced password: %v", err)
+	}
+	if err := f.s.Update(func(t *Tx) error { return t.StillSignedIn(bound) }); err != ErrSignInExpired {
+		t.Fatalf("StillSignedIn with the replaced password: %v", err)
+	}
+	if err := f.s.Update(func(t *Tx) error { return t.StillSignedIn(f.bob) }); err != nil {
+		t.Fatalf("StillSignedIn of a user bound to no password: %v", err)
+	}
+}
+
+// TestScrub: a scrubbing transaction is a transaction like any other, and
+// the log can be emptied after it.
+func TestScrub(t *testing.T) {
+	n := &notes{}
+	f := setupWith(t, n.extension())
+	f.note(f.alice, "a value that must not stay readable")
+	boom := errors.New("stop")
+	err := f.s.Scrub(func(t *Tx) error {
+		t.Exec("UPDATE notes SET note = 'sealed'")
+		return boom
+	})
+	if err != boom || f.noteOf(f.alice) != "a value that must not stay readable" {
+		t.Fatalf("a failed scrub: %v, note %q", err, f.noteOf(f.alice))
+	}
+	if err := f.s.Scrub(func(t *Tx) error { _, err := t.Exec("UPDATE notes SET note = 'sealed'"); return err }); err != nil {
+		t.Fatal(err)
+	}
+	// The reader's connection would hold the log open.
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		done, err := f.s.TruncateWAL()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if done {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the log was never emptied")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if st, err := os.Stat(filepath.Join(f.s.Dir(), "willow.db-wal")); err != nil || st.Size() != 0 {
+		t.Fatalf("the log after TruncateWAL: %v, %v", st, err)
+	}
+	for _, name := range []string{"willow.db", "willow.db-wal"} {
+		if b, _ := os.ReadFile(filepath.Join(f.s.Dir(), name)); strings.Contains(string(b), "must not stay readable") {
+			t.Fatalf("%s still holds the value", name)
+		}
+	}
+	if f.noteOf(f.alice) != "sealed" {
+		t.Fatal(f.noteOf(f.alice))
+	}
+	// Later writes are ordinary ones again.
+	f.note(f.bob, "plain")
+}

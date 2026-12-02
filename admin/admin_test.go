@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"errors"
+	"flag"
 	"io"
 	"net"
 	"net/http"
@@ -27,7 +28,7 @@ func TestUserSetPassword(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tok, err := s.IssueToken(u, "web", store.TokenTTLWeb)
+	tok, err := s.IssueToken(u, "web", 12*time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -35,10 +36,10 @@ func TestUserSetPassword(t *testing.T) {
 
 	// Standard input is not a terminal under go test, so the password is read from it.
 	stdin = bufio.NewReader(strings.NewReader("a new password\n"))
-	if err := run("willow", "user set-password", []string{"--data", dir, "--username", "nobody"}); err == nil || !strings.Contains(err.Error(), "not found") {
+	if err := run("willow", "user set-password", []string{"--data", dir, "--username", "nobody"}, nil, nil); err == nil || !strings.Contains(err.Error(), "not found") {
 		t.Fatalf("unknown user: %v", err)
 	}
-	if err := run("willow", "user set-password", []string{"--data", dir, "--username", "bob"}); err != nil {
+	if err := run("willow", "user set-password", []string{"--data", dir, "--username", "bob"}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -62,91 +63,14 @@ func TestUserSetPassword(t *testing.T) {
 	}
 }
 
-// TestLostSecretKey: without its secret key a repository with two-factor
-// secrets refuses to verify or serve, and reset-2fa --all recovers it.
-func TestLostSecretKey(t *testing.T) {
-	dir := t.TempDir()
-	s, err := store.Open(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	u, _ := s.CreateUser(nil, "alice", "Alice Example", "alice@example.org", "a long password", store.RoleProgrammer)
-	secret, err := s.BeginTwoFactor(u)
-	if err != nil {
-		t.Fatal(err)
-	}
-	code, _ := store.TOTP(secret, time.Now())
-	if _, err := s.EnableTwoFactor(u, "a long password", code, ""); err != nil {
-		t.Fatal(err)
-	}
-	s.Close()
-	if err := run("willow", "verify", []string{"--data", dir}); err != nil {
-		t.Fatalf("verify with the key: %v", err)
-	}
-	moved := filepath.Join(t.TempDir(), "elsewhere.key")
-	if err := os.Rename(filepath.Join(dir, store.SecretKeyName), moved); err != nil {
-		t.Fatal(err)
-	}
-	for _, cmd := range []string{"verify", "serve", "user unlock"} {
-		err := run("willow", cmd, []string{"--data", dir, "--username", "alice"})
-		if err == nil || !strings.Contains(err.Error(), "'willow user reset-2fa --all'") {
-			t.Fatalf("%s without the key: %v", cmd, err)
-		}
-	}
-	// A server built on Willow tells its administrators to run its own
-	// command: they may not have willow installed.
-	if err := Run("grove", []string{"verify", "--data", dir}); err == nil || !strings.Contains(err.Error(), "'grove user reset-2fa --all'") {
-		t.Fatalf("verify as grove without the key: %v", err)
-	}
-	if s, err := Open("grove", dir, ""); err == nil || !strings.Contains(err.Error(), "'grove user reset-2fa --all'") {
-		if s != nil {
-			s.Close()
-		}
-		t.Fatalf("Open as grove without the key: %v", err)
-	}
-	if err := run("willow", "verify", []string{"--data", dir, "--secret-key", moved}); err != nil {
-		t.Fatalf("verify with --secret-key: %v", err)
-	}
-	t.Setenv("WILLOW_SECRET_KEY_FILE", moved)
-	if err := run("willow", "verify", []string{"--data", dir}); err != nil {
-		t.Fatalf("verify with WILLOW_SECRET_KEY_FILE: %v", err)
-	}
-	t.Setenv("WILLOW_SECRET_KEY_FILE", "")
-	if err := run("willow", "user reset-2fa", []string{"--data", dir, "--all", "--username", "alice"}); err == nil {
-		t.Fatal("--all with --username accepted")
-	}
-	if err := run("willow", "user reset-2fa", []string{"--data", dir, "--all"}); err != nil {
-		t.Fatalf("reset all without the key: %v", err)
-	}
-	if err := run("willow", "verify", []string{"--data", dir}); err != nil {
-		t.Fatalf("verify after reset: %v", err)
-	}
-	s, err = store.OpenExisting(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
-	if on, _ := s.SecondFactorRequired(u); on {
-		t.Fatal("two-factor still on")
-	}
-}
-
-// TestInitMakesKey: init makes the secret key, readable only by its owner.
-func TestInitMakesKey(t *testing.T) {
+// TestInitKeepsTheRepositoryPrivate: a new repository is its owner's alone
+// to read. Windows has no file modes: the folder's access list protects it.
+func TestInitKeepsTheRepositoryPrivate(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "repo")
 	stdin = bufio.NewReader(strings.NewReader("a long password\n"))
-	if err := run("willow", "init", []string{"--data", dir, "--admin", "root", "--name", "Root Example", "--email", "root@example.org"}); err != nil {
+	if err := run("willow", "init", []string{"--data", dir, "--admin", "root", "--name", "Root Example", "--email", "root@example.org"}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	st, err := os.Stat(filepath.Join(dir, store.SecretKeyName))
-	if err != nil {
-		t.Fatalf("key after init: %v", err)
-	}
-	// Windows has no file modes: the folder's access list protects the key.
-	if runtime.GOOS != "windows" && st.Mode().Perm() != 0o600 {
-		t.Fatalf("key after init has mode %v", st.Mode())
-	}
-	// Nor is the rest of a new repository anyone else's to read.
 	for name, want := range map[string]os.FileMode{"": 0o700, "willow.db": 0o600, "objects": 0o700} {
 		st, err := os.Stat(filepath.Join(dir, name))
 		if err != nil {
@@ -159,7 +83,7 @@ func TestInitMakesKey(t *testing.T) {
 }
 
 // TestRunNamesTheProgram: a server built on Willow runs these commands under
-// its own name, which its messages and its environment variable use.
+// its own name, which its messages use.
 func TestRunNamesTheProgram(t *testing.T) {
 	empty := t.TempDir()
 	err := Run("grove", []string{"verify", "--data", empty})
@@ -172,13 +96,10 @@ func TestRunNamesTheProgram(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(empty, "willow.db")); err == nil {
 		t.Fatal("an unknown command created a repository")
 	}
-	if got := SecretKeyEnv("grove"); got != "GROVE_SECRET_KEY_FILE" {
-		t.Fatalf("SecretKeyEnv = %s", got)
-	}
 	if u := Commands("grove"); !strings.Contains(u, "grove user add-key") || strings.Contains(u, "PROG") {
 		t.Fatalf("Commands: %s", u)
 	}
-	if _, err := Open("willow", empty, ""); err == nil || !strings.Contains(err.Error(), "'willow init'") {
+	if _, err := Open("willow", empty); err == nil || !strings.Contains(err.Error(), "'willow init'") {
 		t.Fatalf("Open without a repository: %v", err)
 	}
 }
@@ -196,7 +117,8 @@ func TestPublicURL(t *testing.T) {
 
 // TestBackupOfARunningRepository: a backup taken while the repository is
 // open and has revisions the database has not yet folded into willow.db
-// holds all of them, verifies, and leaves the secret key behind.
+// holds all of them and verifies, and holds nothing but the database and
+// the objects it names.
 func TestBackupOfARunningRepository(t *testing.T) {
 	dir := t.TempDir()
 	s, err := store.Open(dir)
@@ -227,14 +149,24 @@ func TestBackupOfARunningRepository(t *testing.T) {
 	// The server still has the repository open: back it up as another
 	// process would.
 	out := filepath.Join(t.TempDir(), "copy")
-	if err := run("willow", "backup", []string{"--data", dir, "--out", out}); err != nil {
+	if err := run("willow", "backup", []string{"--data", dir, "--out", out}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := run("willow", "backup", []string{"--data", dir, "--out", out}); err == nil || !strings.Contains(err.Error(), "not empty") {
+	if err := run("willow", "backup", []string{"--data", dir, "--out", out}, nil, nil); err == nil || !strings.Contains(err.Error(), "not empty") {
 		t.Fatalf("a second backup into the same directory: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(out, store.SecretKeyName)); err == nil {
-		t.Fatal("the backup holds the secret key")
+	// A file a server built on Willow keeps beside the repository (Grove's
+	// key) is not copied, and nothing is left of the copy's making.
+	if err := os.WriteFile(filepath.Join(dir, "secret.key"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	again := filepath.Join(t.TempDir(), "again")
+	if err := run("willow", "backup", []string{"--data", dir, "--out", again}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	names, _ := os.ReadDir(again)
+	if len(names) != 2 || names[0].Name() != "objects" || names[1].Name() != "willow.db" {
+		t.Fatalf("the backup holds %v", names)
 	}
 	if _, err := os.Stat(filepath.Join(out, "objects", "not-an-object")); err == nil {
 		t.Fatal("the backup holds a file that is not an object")
@@ -323,7 +255,7 @@ func TestArgumentThatIsNoFlagIsRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.Close()
-	err = run("willow", "area restrict", []string{"--data", dir, "--path", "S/QC", "x", "--open"})
+	err = run("willow", "area restrict", []string{"--data", dir, "--path", "S/QC", "x", "--open"}, nil, nil)
 	if err == nil || !strings.Contains(err.Error(), `unexpected argument "x"`) {
 		t.Fatalf("a stray argument: %v", err)
 	}
@@ -335,4 +267,68 @@ func TestArgumentThatIsNoFlagIsRefused(t *testing.T) {
 	if as, _ := s.Areas(); len(as) != 1 || as[0].Restricted {
 		t.Fatalf("the refused command changed the area: %+v", as)
 	}
+}
+
+// TestRunWith: a server built on Willow runs these commands with flags of
+// its own, parsed with Willow's, and opens the repository with its
+// extension; willow then leaves that repository to it.
+func TestRunWith(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "repo")
+	var flagValue *string
+	asked := 0
+	ext := &store.Extension{Name: "grove", Tables: []string{"grove_notes"},
+		Init: func(t *store.Tx) error {
+			_, err := t.Exec("CREATE TABLE IF NOT EXISTS grove_notes (note TEXT NOT NULL)")
+			return err
+		},
+		Verify: func(q store.Querier, r *store.VerifyReport) error {
+			var n int
+			if err := q.QueryRow("SELECT COUNT(*) FROM grove_notes").Scan(&n); err != nil {
+				return err
+			}
+			r.Count("notes", n)
+			return nil
+		}}
+	grove := func(args ...string) error {
+		return RunWith("grove", args, func(fs *flag.FlagSet) { flagValue = fs.String("note-file", "", "") },
+			func() ([]store.Option, error) {
+				asked++
+				if *flagValue == "refuse" {
+					return nil, errors.New("no such note file")
+				}
+				return []store.Option{store.WithExtension(ext)}, nil
+			})
+	}
+	stdin = bufio.NewReader(strings.NewReader("a long password\n"))
+	if err := grove("init", "--note-file", "refuse", "--data", dir, "--admin", "root", "--name", "Root Example", "--email", "root@example.org"); err == nil || err.Error() != "no such note file" {
+		t.Fatalf("init with options that fail: %v", err)
+	}
+	if _, err := os.Stat(dir); err == nil {
+		t.Fatal("a refused init created the repository")
+	}
+	if err := grove("init", "--note-file", "notes", "--data", dir, "--admin", "root", "--name", "Root Example", "--email", "root@example.org"); err != nil {
+		t.Fatal(err)
+	}
+	if *flagValue != "notes" || asked != 2 {
+		t.Fatalf("flag %q, options asked for %d times", *flagValue, asked)
+	}
+	if err := grove("verify", "--data", dir); err != nil {
+		t.Fatalf("verify with the extension: %v", err)
+	}
+	// The repository is Grove's now: willow's own commands refuse it.
+	stdin = bufio.NewReader(strings.NewReader("another password\n"))
+	for _, cmd := range [][]string{{"verify"}, {"user", "set-password", "--username", "root"}, {"backup", "--out", filepath.Join(t.TempDir(), "copy")}} {
+		err := Run("willow", append(cmd, "--data", dir))
+		if err == nil || !strings.Contains(err.Error(), "use 'grove <command>'") {
+			t.Fatalf("willow %s on Grove's repository: %v", strings.Join(cmd, " "), err)
+		}
+	}
+	if _, err := Open("willow", dir); err == nil {
+		t.Fatal("Open without the extension opened Grove's repository")
+	}
+	s, err := Open("grove", dir, store.WithExtension(ext))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
 }

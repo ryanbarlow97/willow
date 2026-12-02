@@ -132,7 +132,7 @@ Every user also has a unique email address, matched ignoring case in any script 
 
 Grove, the web platform built on Willow, adds a web sign-in to the same accounts: browser
 sessions, two-factor authentication, security keys and passkeys, and Google and Microsoft
-accounts. That is described in Grove's own reference, not here. Nothing on this page needs
+accounts. That is Grove's, and is described in its own reference. Nothing on this page needs
 Grove.
 
 ## FAILED ATTEMPTS
@@ -177,34 +177,6 @@ recorded, so one client writes at most 20 failure events, and a few lockout even
 minutes. Key registrations (`sshkey.add`), sign-ins (`token.issue`), password resets
 (`user.password_reset`), email changes (`user.email`) and deactivations (`user.active`) are
 recorded too.
-
-## THE SECRET KEY
-
-A repository can hold two-factor secrets: Grove's web sign-in stores each user's
-authenticator secret there. They are encrypted in the repository database (AES-256-GCM, each
-bound to its user) with Willow's secret key, which is kept outside the database: by default
-in `secret.key` in the data directory, made when the repository is first opened, or wherever
-`--secret-key` names ([willow(1)](/docs/willow)). A copy of the database alone, such as a
-leaked file or a database backup, therefore gives away no working second factor. Back the key
-up apart from the database, and keep it where the database's backups are not: anyone with
-both can read the secrets.
-
-A repository that only `willow` has ever served holds no such secrets, and a lost key is then
-simply made again. Once any user has set two-factor up, every `willow` command refuses to run
-when the key that encrypted the secrets is missing or another key is given, rather than
-treating two-factor as off. The message names the key file and the key's id. Restore the key
-file, or name it with `--secret-key`. If it is lost for good, `willow user reset-2fa --all`
-([willow-user(1)](/docs/willow-user)) works without it: it removes everyone's authenticator
-app (users with a security key keep it, and their recovery codes), and the next command makes
-a new key. `willow user reset-2fa --username` turns two-factor off for one user who has lost
-every second factor.
-
-Repositories from before encryption are upgraded when first opened: the key is made and each
-secret is encrypted, recorded in the audit trail as `user.2fa_secret_encrypt`. Backups made
-before the upgrade still hold the secrets in clear: protect or destroy them, or have users
-set two-factor up again.
-[willow-verify(1)](/docs/willow-verify) checks that every secret is encrypted and opens with
-the key.
 
 ## SEE ALSO
 

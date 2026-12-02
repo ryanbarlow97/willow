@@ -31,12 +31,7 @@ what is committed meanwhile is not in the snapshot):
   hash, so only their number is checked);
 - that every program marked validated has exactly the program, QC program and dependencies
   its latest approval signed;
-- every output record against the digest written into the audit chain;
-- that every two-factor secret is encrypted and opens with the secret key, for its own user
-  ([willowaccess(7)](/docs/willowaccess)).
-
-Like every `willow` command, it refuses to run without the secret key that encrypted the
-two-factor secrets, and says how to restore or replace it.
+- every output record against the digest written into the audit chain.
 
 Prints the head revision and audit position, every problem found, and exits non-zero if
 there are any.
@@ -55,7 +50,7 @@ fails unless both chains still contain them.
 
 ```
 $ willow verify --data /srv/willow --anchor /validated/willow-anchor-2026-11.json
-Checked 12 revisions, 18 blobs, 74 audit events, 14 signatures, 8 reviews, 3 two-factor secrets
+Checked 12 revisions, 18 blobs, 74 audit events, 14 signatures, 8 reviews
 Head r12 e4384b4474..., audit #74 6144c7d890...
 All integrity checks passed.
 ```

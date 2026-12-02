@@ -67,7 +67,7 @@ that has not sent its request headers within 10 seconds, a request that takes mo
     not itself a trusted proxy. `X-Forwarded-For` from any other connection is ignored, since a
     client could send whatever it liked.
 
-`--data` and `--secret-key` are described in [willow(1)](/docs/willow).
+`--data` is described in [willow(1)](/docs/willow).
 
 ## EXAMPLES
 

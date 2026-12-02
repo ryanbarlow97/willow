@@ -5,7 +5,6 @@ import (
 	"errors"
 	"net/netip"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -21,10 +20,11 @@ import (
 //     unlock) while the server runs. Sign-in and in-session checks (signing,
 //     confirming a settings change) are counted separately: strangers at the
 //     sign-in form cannot stop a signed-in user from signing.
-//   - Trusted browsers (devices.go): a browser where the user has signed in
-//     fully holds a device cookie, and signs in to that account with its own
-//     allowance of MaxFailures instead of the account's sign-in allowance and
-//     its client's. Strangers who lock the account's sign-in form, from any
+//   - A server's own allowances (AuthenticateWith): a server built on Willow
+//     may count a sign-in against an allowance of its own for that account,
+//     with its own MaxFailures, instead of the account's sign-in allowance
+//     and the client's. Grove gives one to each browser a user has signed in
+//     from, so strangers who lock the account's sign-in form, from any
 //     number of addresses, do not lock the user's own browsers.
 //   - Clients: MaxClientFailures failures from one client address within
 //     FailureWindow refuse that client's sign-ins for the rest of the window,
@@ -57,8 +57,8 @@ const (
 	MaxClientFailures  = 20
 	MaxNetworkFailures = 5 * MaxClientFailures // per IPv6 /48
 
-	scopeSignIn  = "sign-in" // the sign-in form
-	scopeSession = "session" // password checks by a signed-in user
+	ScopeSignIn  = "sign-in" // the allowance of the sign-in form
+	ScopeSession = "session" // the allowance of checks by a signed-in user
 
 	maxTracked          = 10000 // client addresses, networks or unknown names held
 	evictSample         = 256   // keys compared to choose one to forget
@@ -473,7 +473,7 @@ func (s *Store) nameFailure(name string, a *attempt, detail map[string]any, lock
 			return err
 		}
 		if len(nameLockouts) > 0 {
-			if err := appendAudit(t, System, "auth.lockout", name, map[string]any{"minutes": int(FailureWindow.Minutes()), "scope": scopeSignIn}); err != nil {
+			if err := appendAudit(t, System, "auth.lockout", name, map[string]any{"minutes": int(FailureWindow.Minutes()), "scope": ScopeSignIn}); err != nil {
 				return err
 			}
 		}
@@ -510,9 +510,10 @@ func (s *Store) audited(t *sql.Tx, k accountScope, target string, actor *User, a
 	}
 	if n == MaxFailures {
 		lock := map[string]any{"minutes": int(FailureWindow.Minutes()), "scope": k.scope}
-		if strings.HasPrefix(k.scope, "device:") {
-			lock["scope"] = scopeSignIn
-			lock["trusted_browser"] = true
+		if k.scope != ScopeSignIn && k.scope != ScopeSession {
+			// An allowance of the server's own, which it gives at sign-in.
+			lock["scope"] = ScopeSignIn
+			lock["allowance"] = k.scope
 		}
 		if err := appendAudit(t, System, "auth.lockout", target, lock); err != nil {
 			return err

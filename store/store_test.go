@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/ryanbarlow97/willow/core"
 )
@@ -20,6 +21,27 @@ type fixture struct {
 	t                             *testing.T
 	s                             *Store
 	admin, alice, bob, carol, vic *User
+}
+
+// webTTL is the life of the sessions these tests issue.
+const webTTL = 12 * time.Hour
+
+func (f *fixture) actions(target string) []string {
+	evs, _ := f.s.Audit(AuditQuery{Target: target, Limit: 100})
+	var out []string
+	for i := len(evs) - 1; i >= 0; i-- {
+		out = append(out, evs[i].Action)
+	}
+	return out
+}
+
+func contains(xs []string, x string) bool {
+	for _, v := range xs {
+		if v == x {
+			return true
+		}
+	}
+	return false
 }
 
 func setup(t *testing.T) *fixture {
@@ -286,6 +308,13 @@ func TestProvenanceStatus(t *testing.T) {
 	}
 	if o.Status != OutputUnvalidated {
 		t.Fatalf("expected unvalidated, got %s", o.Status)
+	}
+	// the run that made the dataset the table read
+	if up, err := f.s.OutputBefore(adslOut, o.ID); err != nil || up == nil || up.Path != "S/data/adsl.xpt" {
+		t.Fatalf("the run that made the input: %+v, %v", up, err)
+	}
+	if up, err := f.s.OutputBefore(core.HashBytes([]byte("rtf")), o.ID); err != nil || up != nil {
+		t.Fatalf("an output made nothing before itself: %+v, %v", up, err)
 	}
 	// a run attributed to content that was never committed is refused
 	bad := pin(tae)

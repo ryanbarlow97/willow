@@ -1,10 +1,10 @@
 ---
 label: willow user
-summary: Add, deactivate and unlock users, change site roles, reset passwords and two-factor sign-in, change email addresses, and register SSH keys
+summary: Add, deactivate and unlock users, change site roles, reset passwords, change email addresses, and register SSH keys
 ---
 ## NAME
 
-willow-user - Add, deactivate and unlock users, change site roles, reset passwords and two-factor sign-in, change email addresses, and register SSH keys
+willow-user - Add, deactivate and unlock users, change site roles, reset passwords, change email addresses, and register SSH keys
 
 ## SYNOPSIS
 
@@ -17,8 +17,6 @@ willow user set-email --data <dir> --username <user> --email <email>
 willow user set-role --data <dir> --username <user> --role (programmer|viewer|admin)
 willow user deactivate --data <dir> --username <user>
 willow user unlock --data <dir> --username <user>
-willow user reset-2fa --data <dir> --username <user>
-willow user reset-2fa --data <dir> --all
 ```
 
 ## DESCRIPTION
@@ -69,23 +67,6 @@ person.
 before its 15 minutes are up, and records it in the audit trail. It works while the server is
 running. Lockouts of client addresses and networks are not lifted; they end with their window.
 
-`reset-2fa` turns off a user's two-factor authentication and deletes their security keys,
-authenticator app and recovery codes. Two-factor authentication belongs to Grove's web
-sign-in, but its secrets are kept in the repository, so the command that resets them is
-here. It is for a user who has lost their keys, their app and
-their recovery codes. Confirm who is asking before you run it. The user then signs in to
-Grove with their password alone until they set two-factor up again. The reset is recorded in
-the audit trail as `user.2fa_reset`.
-
-`reset-2fa --all` removes every user's authenticator app, and discards set-ups not yet
-confirmed. It is for a lost secret key ([willow(1)](/docs/willow)): without the key no
-authenticator secret can be read, so once any user has set two-factor up, every `willow`
-command refuses to open the repository until the key is restored or two-factor is reset. It
-runs without the key, and records a `user.2fa_reset` for each user who had the app on.
-Security keys need no secret key, so users who also have one keep it, and their recovery
-codes, and stay protected; for everyone else two-factor is off. Willow makes a new key the
-next time it opens the repository; tell the users to set their app up again.
-
 ## ROLES
 
 These are site roles. What a user may do in each study or deliverable also depends on their
@@ -123,9 +104,6 @@ project role there ([willowaccess(7)](/docs/willowaccess), [willow-area(1)](/doc
 `--title` _&lt;title&gt;_
 :   A name for the key, such as the computer it is on.
 
-`--all`
-:   With `reset-2fa`: every user, instead of `--username`.
-
 ## EXAMPLES
 
 ```
@@ -141,11 +119,6 @@ Repeat password:
 Set a new password for akhan and revoked their tokens
 $ willow user set-email --data /srv/willow --username akhan --email ali.khan@example.org
 Changed the email address of akhan to ali.khan@example.org
-$ willow user reset-2fa --data /srv/willow --username akhan
-Turned off two-factor authentication for akhan; they sign in with their password alone until they set it up again
-$ willow user reset-2fa --data /srv/willow --all
-Removed the authenticator app of mlopez; they keep two-factor authentication with their security keys
-Turned off two-factor authentication for 2 users (akhan, jsmith); they sign in with their password alone until they set it up again
 $ willow user set-role --data /srv/willow --username akhan --role admin
 akhan is now a site administrator
 $ willow user deactivate --data /srv/willow --username akhan

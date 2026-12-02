@@ -133,7 +133,7 @@ func TestLostSecretKey(t *testing.T) {
 
 // TestInitMakesKey: init makes the secret key, readable only by its owner.
 func TestInitMakesKey(t *testing.T) {
-	dir := t.TempDir()
+	dir := filepath.Join(t.TempDir(), "repo")
 	stdin = bufio.NewReader(strings.NewReader("a long password\n"))
 	if err := run("willow", "init", []string{"--data", dir, "--admin", "root", "--name", "Root Example", "--email", "root@example.org"}); err != nil {
 		t.Fatal(err)
@@ -145,6 +145,16 @@ func TestInitMakesKey(t *testing.T) {
 	// Windows has no file modes: the folder's access list protects the key.
 	if runtime.GOOS != "windows" && st.Mode().Perm() != 0o600 {
 		t.Fatalf("key after init has mode %v", st.Mode())
+	}
+	// Nor is the rest of a new repository anyone else's to read.
+	for name, want := range map[string]os.FileMode{"": 0o700, "willow.db": 0o600, "objects": 0o700} {
+		st, err := os.Stat(filepath.Join(dir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if runtime.GOOS != "windows" && st.Mode().Perm() != want {
+			t.Errorf("%s after init has mode %v, want %v", filepath.Join(dir, name), st.Mode().Perm(), want)
+		}
 	}
 }
 
@@ -296,5 +306,33 @@ func TestServeFinishesRequestsInProgress(t *testing.T) {
 	}
 	if err := <-served; err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestArgumentThatIsNoFlagIsRefused: flags end at the first argument that
+// is not one, so a stray word used to switch off every flag after it:
+// "area restrict --path S/QC x --open" restricted the area.
+func TestArgumentThatIsNoFlagIsRefused(t *testing.T) {
+	dir := t.TempDir()
+	s, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	admin, _ := s.CreateUser(nil, "admin", "Admin", "admin@example.org", "a long password", store.RoleAdmin)
+	if err := s.CreateArea(admin, store.Area{Path: "S/QC", Kind: "effort", Title: "QC"}); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	err = run("willow", "area restrict", []string{"--data", dir, "--path", "S/QC", "x", "--open"})
+	if err == nil || !strings.Contains(err.Error(), `unexpected argument "x"`) {
+		t.Fatalf("a stray argument: %v", err)
+	}
+	s, err = store.OpenExisting(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if as, _ := s.Areas(); len(as) != 1 || as[0].Restricted {
+		t.Fatalf("the refused command changed the area: %+v", as)
 	}
 }

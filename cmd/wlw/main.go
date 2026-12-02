@@ -146,6 +146,16 @@ type multi []string
 func (m *multi) String() string     { return strings.Join(*m, ",") }
 func (m *multi) Set(v string) error { *m = append(*m, v); return nil }
 
+// atMost refuses arguments a command has no use for. Ignoring them would do
+// something other than what was asked: "wlw update adsl.sas" would update
+// every file.
+func atMost(max int, pos []string, usage string) error {
+	if len(pos) > max {
+		return fmt.Errorf("unexpected argument %q\nusage: %s", pos[max], usage)
+	}
+	return nil
+}
+
 func parse(fs *flag.FlagSet, args []string) []string {
 	if jsonOut {
 		fs.SetOutput(io.Discard)
@@ -445,6 +455,9 @@ func cmdLogin(args []string, server string) error {
 	identity := fs.String("i", "", "private key file")
 	fs.StringVar(identity, "identity", "", "private key file")
 	pos := parse(fs, args)
+	if err := atMost(1, pos, "wlw login <server> [-i <keyfile>]"); err != nil {
+		return err
+	}
 	if len(pos) > 0 {
 		server = pos[0]
 	}
@@ -477,6 +490,9 @@ func cmdCheckout(args []string, server string) error {
 	pos := parse(fs, args)
 	if len(pos) == 0 {
 		return errors.New("usage: wlw checkout <repo-path> [dir]")
+	}
+	if err := atMost(2, pos, "wlw checkout [--rev <n>] [--include <dir>[,<dir>...]] <repo-path> [<directory>]"); err != nil {
+		return err
 	}
 	root, err := core.NormPath(pos[0])
 	if err != nil {
@@ -535,6 +551,9 @@ func cmdCheckout(args []string, server string) error {
 }
 
 func cmdStatus(args []string) error {
+	if err := atMost(0, noOptions(args), "wlw status"); err != nil {
+		return err
+	}
 	c, err := open("", true)
 	if err != nil {
 		return err
@@ -585,7 +604,9 @@ func cmdStatus(args []string) error {
 func cmdUpdate(args []string) error {
 	fs := flag.NewFlagSet("update", flag.ContinueOnError)
 	rev := fs.Int64("rev", 0, "revision")
-	parse(fs, args)
+	if err := atMost(0, parse(fs, args), "wlw update [--rev <n>] (it updates the whole working copy)"); err != nil {
+		return err
+	}
 	c, err := open("", true)
 	if err != nil {
 		return err
@@ -744,6 +765,10 @@ func cmdUnlock(args []string) error {
 }
 
 func cmdLocks(args []string, server string) error {
+	args = noOptions(args)
+	if err := atMost(1, args, "wlw locks [<path>]"); err != nil {
+		return err
+	}
 	c, err := open(server, false)
 	if err != nil {
 		return err
@@ -773,6 +798,9 @@ func cmdLog(args []string, server string) error {
 	fs := flag.NewFlagSet("log", flag.ContinueOnError)
 	n := fs.Int("n", 20, "number of revisions")
 	pos := parse(fs, args)
+	if err := atMost(1, pos, "wlw log [-n <count>] [<path>]"); err != nil {
+		return err
+	}
 	c, err := open(server, false)
 	if err != nil {
 		return err
@@ -1097,7 +1125,9 @@ func cmdQC(args []string, server string) error {
 		fs := flag.NewFlagSet("qc list", flag.ContinueOnError)
 		mine := fs.Bool("mine", false, "reviews assigned to me")
 		state := fs.String("state", "", "open, approved, changes_requested, superseded, withdrawn")
-		parse(fs, args)
+		if err := atMost(0, parse(fs, args), "wlw qc list [--mine] [--state <state>]"); err != nil {
+			return err
+		}
 		q := client.Q("state", *state)
 		if *mine {
 			q.Set("reviewer", c.user)

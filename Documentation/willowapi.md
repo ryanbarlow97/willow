@@ -164,7 +164,8 @@ password, must not be repeated. Paths you cannot access answer `not_found`.
 
 `GET /audit?target=&user=&before=&limit=`
 :   Audit events, newest first. Non-administrators receive only path events for paths they
-    can access.
+    can access. As in `GET /log`, what the caller may not see does not count towards
+    `limit`: a page shorter than `limit` is the last.
 
 `GET /areas`, `POST /areas`, `POST /areas/access`, `GET /users`, `POST /users`
 :   Areas and users. `GET /areas` lists the areas the caller can see, each with `everyone`
@@ -172,7 +173,8 @@ password, must not be repeated. Paths you cannot access answer `not_found`.
     register areas anywhere and add users; a project admin registers areas inside their
     project. `POST /areas/access` takes `path`, `restricted` and `members` (a list of user
     names that replaces the members; those already listed keep their role, new ones become
-    contributors).
+    contributors). `GET /users` gives an administrator every account in full, and anyone
+    else the user names, full names and whether each account is active.
 
 `POST /areas/everyone`
 :   `{"path", "everyone"}`: what users who are not members may do in an area: `contributor`,

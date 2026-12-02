@@ -113,6 +113,24 @@ func (s *Store) RecordOutput(u *User, req RecordOutputRequest) (*Output, error) 
 		if err := requireLevel(t, u, LevelContribute, p); err != nil {
 			return err
 		}
+		acc, err := loadAccess(t, u)
+		if err != nil {
+			return err
+		}
+		// Named as they are stored, so that no other spelling of a path
+		// passes for a different one.
+		pins := []*Pin{&req.Program}
+		for i := range req.Deps {
+			pins = append(pins, &req.Deps[i])
+		}
+		for _, pin := range pins {
+			if pin.Path, err = core.MustFilePath(pin.Path); err != nil {
+				return err
+			}
+			if err := acc.RequireLevel(LevelRead, pin.Path); err != nil {
+				return err
+			}
+		}
 		if err := verifyPin(t, &req.Program); err != nil {
 			return err
 		}
@@ -129,11 +147,19 @@ func (s *Store) RecordOutput(u *User, req RecordOutputRequest) (*Output, error) 
 			delete(declared, req.Deps[i].Path)
 		}
 		if len(declared) > 0 {
-			var missing []string
+			// A dependency the caller cannot see is not named to them.
+			missing, hidden := []string{}, 0
 			for d := range declared {
-				missing = append(missing, d)
+				if acc.Can(d) {
+					missing = append(missing, d)
+				} else {
+					hidden++
+				}
 			}
 			sort.Strings(missing)
+			if hidden > 0 {
+				missing = append(missing, fmt.Sprintf("%d in an area you have no access to", hidden))
+			}
 			return core.BadRequest("run is missing declared dependencies: %s", strings.Join(missing, ", "))
 		}
 		sort.Slice(req.Deps, func(i, j int) bool { return req.Deps[i].Path < req.Deps[j].Path })

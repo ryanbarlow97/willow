@@ -192,33 +192,33 @@ func (s *Store) AcquireLocks(u *User, req LockRequest) ([]Lock, error) {
 // project with Force and a Reason).
 func (s *Store) ReleaseLocks(u *User, req LockRequest) error {
 	paths, force := req.Paths, req.Force
-	if force && u.readOnly() {
-		return core.Forbidden("only administrators can release other users' locks")
-	}
 	return s.tx(func(t *sql.Tx) error {
+		acc, err := loadAccess(t, u)
+		if err != nil {
+			return err
+		}
 		for _, raw := range paths {
 			p, err := core.MustFilePath(raw)
 			if err != nil {
 				return err
 			}
-			if force {
-				acc, err := loadAccess(t, u)
-				if err != nil {
-					return err
-				}
-				if !acc.CanManage(p) {
-					return core.Forbidden("only administrators of the project can release other users' locks")
-				}
-			}
 			owner, name, err := lockOwner(t, p)
 			if err != nil {
 				return err
+			}
+			// Your own lock you can always give up; of a file you cannot
+			// see you are not told whether it is locked, or by whom.
+			if owner != u.ID && !acc.Can(p) {
+				return core.NotFound("%s not found", p)
 			}
 			if owner == 0 {
 				return core.BadRequest("%s is not locked", p)
 			}
 			if owner != u.ID && !force {
 				return core.LockConflict("%s is locked by %s, not you", p, name)
+			}
+			if owner != u.ID && (u.readOnly() || !acc.CanManage(p)) {
+				return core.Forbidden("only administrators of the project can release other users' locks")
 			}
 			if _, err := t.Exec("DELETE FROM locks WHERE path = ?", p); err != nil {
 				return err

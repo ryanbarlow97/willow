@@ -3,6 +3,8 @@ package store
 import (
 	"strings"
 	"testing"
+
+	"github.com/ryanbarlow97/willow/core"
 )
 
 // TestLockReservesOnlyANameThatCanBeAdded: a lock on a path with no file
@@ -55,4 +57,87 @@ func TestLockReservesOnlyANameThatCanBeAdded(t *testing.T) {
 		t.Fatalf("bob added a path alice reserved: %v", err)
 	}
 	f.mustWrite(f.alice, "S/adam/adae.sas", "data adae; run;\n")
+}
+
+// TestRestrictedAreaIsCheckedWhereTheChangeIsMade: the store itself, in the
+// transaction that makes the change, refuses someone outside a restricted
+// area who would change or learn of what is in it: unlinking its QC program,
+// naming its files as dependencies or as the program of an output, or
+// asking to release a lock there.
+func TestRestrictedAreaIsCheckedWhereTheChangeIsMade(t *testing.T) {
+	f := setup(t)
+	const prod, qc = "S/t_ae.sas", "S/QC/t_ae_qc.sas"
+	f.mustWrite(f.alice, prod, "proc report; run;\n")
+	res := f.mustWrite(f.alice, qc, "proc compare; run;\n")
+	if _, err := f.s.SetProgramLinks(f.alice, prod, ptr(qc), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.s.CreateArea(f.admin, Area{Path: "S/QC", Kind: "effort", Title: "QC"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.s.SetAreaAccess(f.admin, "S/QC", true, []string{"carol"}); err != nil {
+		t.Fatal(err)
+	}
+	f.lock(f.carol, qc)
+
+	if _, err := f.s.SetProgramLinks(f.bob, prod, ptr(""), nil); code(err) != "forbidden" || strings.Contains(err.Error(), qc) {
+		t.Errorf("bob unlinked a QC program he cannot see: %v", err)
+	}
+	if p, _ := f.s.Program(prod); p.QCPath != qc {
+		t.Errorf("the QC link is now %q", p.QCPath)
+	}
+	if _, err := f.s.SetProgramLinks(f.bob, prod, nil, []string{qc}); code(err) != "not_found" {
+		t.Errorf("bob named a file he cannot see as a dependency: %v", err)
+	}
+	e, _ := f.s.Stat(qc, 0)
+	hidden := Pin{Path: qc, Rev: res.Changeset.Rev, Blob: e.Blob}
+	if _, err := f.s.RecordOutput(f.bob, RecordOutputRequest{Path: "S/out/t.rtf", Hash: core.HashBytes([]byte("rtf")), Program: hidden}); code(err) != "not_found" {
+		t.Errorf("bob recorded an output of a program he cannot see: %v", err)
+	}
+	if _, err := f.s.RecordOutput(f.bob, RecordOutputRequest{Path: "S/out/t.rtf", Hash: core.HashBytes([]byte("rtf")),
+		Program: Pin{Path: "S//QC/t_ae_qc.sas", Rev: hidden.Rev, Blob: hidden.Blob}}); code(err) != "not_found" {
+		t.Errorf("bob recorded an output of a program he cannot see, spelled another way: %v", err)
+	}
+	for _, req := range []LockRequest{{Paths: []string{qc}}, {Paths: []string{qc}, Force: true, Reason: "mine now"}} {
+		if err := f.s.ReleaseLocks(f.bob, req); code(err) != "not_found" {
+			t.Errorf("bob was told about a lock he cannot see (force %v): %v", req.Force, err)
+		}
+	}
+	// Forcing is refused for someone else's lock, not for a file that has none.
+	f.lock(f.alice, prod)
+	if err := f.s.ReleaseLocks(f.bob, LockRequest{Paths: []string{prod}, Force: true, Reason: "mine now"}); code(err) != "forbidden" {
+		t.Errorf("bob broke alice's lock: %v", err)
+	}
+	f.unlock(f.alice, prod)
+	if err := f.s.ReleaseLocks(f.vic, LockRequest{Paths: []string{prod}, Force: true, Reason: "x"}); code(err) != "bad_request" {
+		t.Errorf("a forced release of a file that is not locked: %v", err)
+	}
+	// A dependency he cannot see is not confirmed to him by accepting it
+	// again, and a production program he cannot see is not named to him.
+	if _, err := f.s.SetProgramLinks(f.carol, prod, nil, []string{qc}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.s.SetProgramLinks(f.bob, prod, nil, []string{qc}); code(err) != "not_found" {
+		t.Errorf("bob named the dependency that is already set: %v", err)
+	}
+	if _, err := f.s.SetProgramLinks(f.carol, prod, nil, []string{}); err != nil {
+		t.Fatal(err)
+	}
+	f.mustWrite(f.carol, "S/QC/t_dm.sas", "proc freq; run;\n")
+	f.mustWrite(f.alice, "S/t_dm_qc.sas", "proc compare; run;\n")
+	f.mustWrite(f.alice, "S/t_vs.sas", "proc means; run;\n")
+	if _, err := f.s.SetProgramLinks(f.carol, "S/QC/t_dm.sas", ptr("S/t_dm_qc.sas"), nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.s.SetProgramLinks(f.bob, "S/t_vs.sas", ptr("S/t_dm_qc.sas"), nil); err == nil || strings.Contains(err.Error(), "S/QC") {
+		t.Errorf("bob linked a QC program in use, or was told by what: %v", err)
+	}
+
+	// carol, who works there, can do all of it.
+	if err := f.s.ReleaseLocks(f.carol, LockRequest{Paths: []string{qc}}); err != nil {
+		t.Error(err)
+	}
+	if _, err := f.s.SetProgramLinks(f.carol, prod, ptr(""), nil); err != nil {
+		t.Error(err)
+	}
 }

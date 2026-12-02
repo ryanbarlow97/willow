@@ -42,12 +42,18 @@ func (s *Store) Put(data []byte) (string, error) {
 	h := core.HashBytes(data)
 	dst := s.path(h)
 	dir := filepath.Dir(dst)
+	// An object that is already there is kept only if it is still intact:
+	// uploading the right bytes again repairs a damaged one.
+	damaged := false
 	if s.Has(h) {
-		// Another writer may still be flushing this object's directories.
-		if err := s.syncChain(dir); err != nil {
-			return "", err
+		if _, err := s.Get(h); err == nil {
+			// Another writer may still be flushing this object's directories.
+			if err := s.syncChain(dir); err != nil {
+				return "", err
+			}
+			return h, nil
 		}
-		return h, nil
+		damaged = true
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
@@ -85,8 +91,9 @@ func (s *Store) Put(data []byte) (string, error) {
 	}
 	if err := os.Rename(tmp.Name(), dst); err != nil {
 		// A concurrent writer may have stored the same object first
-		// (renaming over an existing file fails on Windows).
-		if s.Has(h) {
+		// (renaming over an existing file fails on Windows). A damaged
+		// object that could not be replaced is still damaged.
+		if !damaged && s.Has(h) {
 			os.Remove(tmp.Name())
 			ok = true
 			return h, nil
@@ -134,6 +141,8 @@ func (s *Store) PutVerified(want string, data []byte) error {
 	return err
 }
 
+// Get returns an object's content, and fails if it no longer hashes to its
+// name: a damaged object is never handed out as the content it replaced.
 func (s *Store) Get(h string) ([]byte, error) {
 	if !core.IsHash(h) {
 		return nil, core.BadRequest("invalid object id %q", h)
@@ -151,17 +160,18 @@ func (s *Store) Get(h string) ([]byte, error) {
 		return nil, fmt.Errorf("object %s corrupt: %w", h, err)
 	}
 	defer zr.Close()
-	return io.ReadAll(zr)
+	data, err := io.ReadAll(zr)
+	if err != nil {
+		return nil, fmt.Errorf("object %s corrupt: %w", h, err)
+	}
+	if core.HashBytes(data) != h {
+		return nil, fmt.Errorf("object %s content does not match its hash", h)
+	}
+	return data, nil
 }
 
 // Verify re-reads an object and checks it still hashes to its name.
 func (s *Store) Verify(h string) error {
-	data, err := s.Get(h)
-	if err != nil {
-		return err
-	}
-	if core.HashBytes(data) != h {
-		return fmt.Errorf("object %s content does not match its hash", h)
-	}
-	return nil
+	_, err := s.Get(h)
+	return err
 }

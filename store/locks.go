@@ -41,7 +41,31 @@ func checkCommitLock(q querier, u *User, path, action string) error {
 	if owner == 0 && action != "A" {
 		return core.LockConflict("you must lock %s before changing it (wlw lock %s)", path, path)
 	}
+	if action == "A" {
+		// A new file: nobody else may have reserved its name, in any spelling.
+		return reservedByOther(q, u, path, "add")
+	}
 	return nil
+}
+
+// reservedByOther refuses path if someone else holds a lock on a name that
+// differs from it only in letter case or Unicode normalisation: a lock names
+// a file, and on a Windows desktop both names are one file.
+func reservedByOther(q querier, u *User, path, verb string) error {
+	rows, err := q.Query(`SELECT l.path, u.username FROM locks l JOIN users u ON u.id = l.user_id
+		WHERE l.user_id != ? AND l.path != ? AND willow_fold(l.path) = ?`, u.ID, path, pathFold(path))
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	if rows.Next() {
+		var other, name string
+		if err := rows.Scan(&other, &name); err != nil {
+			return err
+		}
+		return core.LockConflict("cannot %s %s: %s has locked %s, which differs only in letter case or Unicode normalisation", verb, path, name, other)
+	}
+	return rows.Err()
 }
 
 // LockRequest asks for exclusive locks. A working-copy client must state, in
@@ -98,17 +122,32 @@ func (s *Store) AcquireLocks(u *User, req LockRequest) ([]Lock, error) {
 			if !ok && !req.Head {
 				return core.BadRequest("lock %s: state the version you have (bases) or lock the head version explicitly", p)
 			}
-			if ok {
-				cur, err := fileAt(t, p, h)
-				if err != nil {
+			cur, err := fileAt(t, p, h)
+			if err != nil {
+				return err
+			}
+			curBlob := ""
+			if cur != nil {
+				curBlob = cur.Blob
+			}
+			if ok && curBlob != base {
+				return core.OutOfDate("your copy of %s is out of date; run 'wlw update' before locking it", p)
+			}
+			if cur == nil {
+				// A lock on a path with no file reserves the name for a new
+				// one, so it must be a name a commit could add. Without
+				// this, "ADAM/adsl.sas" could be locked beside the lock
+				// someone else holds on adam/adsl.sas, and on a Windows
+				// desktop both are the same file.
+				if err := checkNewPath(t, p, h, nil); err != nil {
+					var ce *core.Error
+					if errors.As(err, &ce) {
+						return core.BadRequest("cannot lock %s: %s", p, strings.TrimPrefix(ce.Message, "cannot add "+p+": "))
+					}
 					return err
 				}
-				curBlob := ""
-				if cur != nil {
-					curBlob = cur.Blob
-				}
-				if curBlob != base {
-					return core.OutOfDate("your copy of %s is out of date; run 'wlw update' before locking it", p)
+				if err := reservedByOther(t, u, p, "lock"); err != nil {
+					return err
 				}
 			}
 			owner, name, err := lockOwner(t, p)

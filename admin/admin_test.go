@@ -179,3 +179,62 @@ func TestPublicURL(t *testing.T) {
 		}
 	}
 }
+
+// TestBackupOfARunningRepository: a backup taken while the repository is
+// open and has revisions the database has not yet folded into willow.db
+// holds all of them, verifies, and leaves the secret key behind.
+func TestBackupOfARunningRepository(t *testing.T) {
+	dir := t.TempDir()
+	s, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	u, err := s.CreateUser(nil, "alice", "Alice Example", "alice@example.org", "a long password", store.RoleProgrammer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, content := range []string{"data adsl; run;\n", "data adae; run;\n"} {
+		h, err := s.PutContent(u, []byte(content))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := store.CommitRequest{Message: "add", Changes: []store.ChangeRequest{{Path: "S/p" + string(rune('a'+i)) + ".sas", Op: "add", Blob: h, BaseRev: int64(i)}}}
+		if _, err := s.Commit(u, req); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// A file among the objects that is not one of them is not copied.
+	if err := os.WriteFile(filepath.Join(dir, "objects", "not-an-object"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// The server still has the repository open: back it up as another
+	// process would.
+	out := filepath.Join(t.TempDir(), "copy")
+	if err := run("willow", "backup", []string{"--data", dir, "--out", out}); err != nil {
+		t.Fatal(err)
+	}
+	if err := run("willow", "backup", []string{"--data", dir, "--out", out}); err == nil || !strings.Contains(err.Error(), "not empty") {
+		t.Fatalf("a second backup into the same directory: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(out, store.SecretKeyName)); err == nil {
+		t.Fatal("the backup holds the secret key")
+	}
+	if _, err := os.Stat(filepath.Join(out, "objects", "not-an-object")); err == nil {
+		t.Fatal("the backup holds a file that is not an object")
+	}
+	b, err := store.OpenExisting(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	rep, err := b.Verify(nil)
+	if err != nil || len(rep.Problems) > 0 || rep.Changesets != 2 || rep.Blobs != 2 {
+		t.Fatalf("the backup verifies as %+v, %v", rep, err)
+	}
+	if data, _, err := b.ReadFile("S/pb.sas", 0); err != nil || string(data) != "data adae; run;\n" {
+		t.Fatalf("the backup's newest file: %q, %v", data, err)
+	}
+}

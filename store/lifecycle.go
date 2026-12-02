@@ -744,12 +744,17 @@ func (s *Store) ApproveQC(u *User, id int64, cred SigningCredentials, comment, e
 			StateValidated, sc.Program.Rev, sc.Program.Rev, at, r.Path); err != nil {
 			return err
 		}
+		// "comment" is 0 when nothing was said: verify then knows that this
+		// approval accounts for no comment.
+		detail := map[string]any{"review": id, "rev": sc.Program.Rev, "comment": 0}
 		if strings.TrimSpace(comment) != "" {
-			if err := insertCommentAt(t, u, id, 0, comment, at); err != nil {
+			cid, err := insertCommentAt(t, u, id, 0, comment, at)
+			if err != nil {
 				return err
 			}
+			detail["comment"], detail["sha256"] = cid, core.HashBytes([]byte(comment))
 		}
-		if err := appendAudit(t, u, "review.approve", r.Path, map[string]any{"review": id, "rev": sc.Program.Rev}); err != nil {
+		if err := appendAudit(t, u, "review.approve", r.Path, detail); err != nil {
 			return err
 		}
 		return signAt(t, u, MeaningApproved, id, sc, comment, at)
@@ -882,10 +887,12 @@ func (s *Store) RejectQC(u *User, id int64, findings string) (*Review, error) {
 		if _, err := t.Exec("UPDATE programs SET state = ?, updated_at = ? WHERE path = ?", StateDevelopment, now, r.Path); err != nil {
 			return err
 		}
-		if err := insertCommentAt(t, u, id, 0, findings, now); err != nil {
+		cid, err := insertCommentAt(t, u, id, 0, findings, now)
+		if err != nil {
 			return err
 		}
-		return appendAudit(t, u, "review.changes_requested", r.Path, map[string]any{"review": id, "findings": findings})
+		return appendAudit(t, u, "review.changes_requested", r.Path,
+			map[string]any{"review": id, "findings": findings, "comment": cid, "sha256": core.HashBytes([]byte(findings))})
 	})
 	if err != nil {
 		return nil, err
@@ -928,14 +935,13 @@ func (s *Store) WithdrawQC(u *User, id int64) (*Review, error) {
 	return s.Review(id)
 }
 
-func insertComment(t querier, u *User, reviewID int64, line int, body string) error {
-	return insertCommentAt(t, u, reviewID, line, body, core.Now())
-}
-
-func insertCommentAt(t querier, u *User, reviewID int64, line int, body, at string) error {
-	_, err := t.Exec("INSERT INTO review_comments(review_id, user_id, line, body, created_at) VALUES (?,?,?,?,?)",
+func insertCommentAt(t querier, u *User, reviewID int64, line int, body, at string) (int64, error) {
+	res, err := t.Exec("INSERT INTO review_comments(review_id, user_id, line, body, created_at) VALUES (?,?,?,?,?)",
 		reviewID, u.ID, line, body, at)
-	return err
+	if err != nil {
+		return 0, err
+	}
+	return res.LastInsertId()
 }
 
 // Comment adds a discussion comment to a review (optionally on a line of the
@@ -955,10 +961,14 @@ func (s *Store) Comment(u *User, reviewID int64, line int, body string) error {
 		if err := requireLevel(t, u, LevelContribute, r.Path); err != nil {
 			return err
 		}
-		if err := insertComment(t, u, reviewID, line, body); err != nil {
+		id, err := insertCommentAt(t, u, reviewID, line, body, core.Now())
+		if err != nil {
 			return err
 		}
-		return appendAudit(t, u, "review.comment", fmt.Sprintf("review/%d", reviewID), map[string]any{"line": line})
+		// The hash of what was said goes into the audit chain, so that
+		// verify notices a comment edited or removed afterwards.
+		return appendAudit(t, u, "review.comment", fmt.Sprintf("review/%d", reviewID),
+			map[string]any{"line": line, "comment": id, "sha256": core.HashBytes([]byte(body))})
 	})
 }
 

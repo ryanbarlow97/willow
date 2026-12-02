@@ -1,6 +1,9 @@
 package core
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestAttributes(t *testing.T) {
 	if _, err := ParseAttributes([]byte("*.sas\n")); err == nil {
@@ -64,6 +67,39 @@ func TestAttributes(t *testing.T) {
 	}
 	if err := a.CheckStored("S/d.xpt", crlf); err != nil {
 		t.Error(err)
+	}
+}
+
+// TestAutoTextLooksAtTheWholeFile: under text=auto, content is converted only
+// if all of it is text, as git decides it. A file that is binary only after
+// its first 8,000 bytes must keep its CRLF pairs.
+func TestAutoTextLooksAtTheWholeFile(t *testing.T) {
+	a, err := ParseAttributes([]byte("* text=auto\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	head := strings.Repeat("%PDF text line\r\n", 600) // 9,600 bytes
+	for name, data := range map[string]string{
+		"a NUL after the first 8,000 bytes": head + "\x00stream\r\n",
+		"a carriage return on its own":      "one\rtwo\r\nthree\r\n",
+		"mostly control characters":         "\x01\x02\x03\x04 a\r\n",
+	} {
+		if got := a.ToRepo("S/report.pdf", []byte(data)); string(got) != data {
+			t.Errorf("%s: converted as text", name)
+		}
+		if err := a.CheckStored("S/report.pdf", []byte(data)); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	for name, c := range map[string][2]string{
+		"long text":                 {head, strings.ReplaceAll(head, "\r\n", "\n")},
+		"tabs and a form feed":      {"a\tb\f\r\n", "a\tb\f\n"},
+		"Latin-1 and UTF-8 letters": {"caf\xe9 caf\xc3\xa9\r\n", "caf\xe9 caf\xc3\xa9\n"},
+		"a DOS end-of-file mark":    {"x\r\n\x1a", "x\n\x1a"},
+	} {
+		if got := a.ToRepo("S/prog.sas", []byte(c[0])); string(got) != c[1] {
+			t.Errorf("%s: ToRepo = %q, want %q", name, got, c[1])
+		}
 	}
 }
 

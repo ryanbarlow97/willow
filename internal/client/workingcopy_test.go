@@ -555,3 +555,53 @@ func TestOldNameOfPendingRenameIsTaken(t *testing.T) {
 		t.Fatalf("status after renaming back: %q", got)
 	}
 }
+
+// TestUpdateKeepsAFileWrittenAfterRemove: 'wlw rm' deletes a file and
+// schedules the deletion. A file at that name afterwards was written since;
+// when the server deletes the old file too, update must settle the removal
+// without deleting what is there now, whatever it holds.
+func TestUpdateKeepsAFileWrittenAfterRemove(t *testing.T) {
+	s, srv := twoUsers(t)
+	a := newWorkspace(t, s, srv, "alice", "S/CSR")
+	write(t, a, "notes.sas", "old notes\n", 0o644)
+	write(t, a, "same.sas", "kept as it was\n", 0o644)
+	if _, err := a.Add([]string{"notes.sas", "same.sas"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Commit("add", nil, false); err != nil {
+		t.Fatal(err)
+	}
+	b := newWorkspace(t, s, srv, "bob", "S/CSR")
+
+	// bob removes both, then starts something new at one name and puts the
+	// other back exactly as it was.
+	if err := b.Remove([]string{"notes.sas", "same.sas"}, false); err != nil {
+		t.Fatal(err)
+	}
+	write(t, b, "notes.sas", "bob's new work, never committed\n", 0o644)
+	write(t, b, "same.sas", "kept as it was\n", 0o644)
+
+	// Meanwhile alice deletes both on the server.
+	if _, err := a.Lock([]string{"notes.sas", "same.sas"}, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Remove([]string{"notes.sas", "same.sas"}, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Commit("delete", nil, true); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := b.Update(0); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(b.Abs("notes.sas")); string(got) != "bob's new work, never committed\n" {
+		t.Fatalf("update left %q of the file written after the remove", got)
+	}
+	if got, _ := os.ReadFile(b.Abs("same.sas")); string(got) != "kept as it was\n" {
+		t.Fatalf("update left %q of the file put back after the remove", got)
+	}
+	if got := statusOf(t, b); got != "? notes.sas, ? same.sas" {
+		t.Fatalf("status after the update: %q", got)
+	}
+}

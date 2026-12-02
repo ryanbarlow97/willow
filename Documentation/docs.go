@@ -95,7 +95,7 @@ var Topics = []Topic{
 	{"QC lifecycle", "fact_check", []string{"wlw-qc", "willowqc", "willowsignatures"}},
 	{"Provenance", "account_tree", []string{"wlw-output", "willowprovenance"}},
 	{"Guides", "menu_book", []string{"willowtutorial", "willowglossary", "willowqc", "willowsignatures", "willowprovenance", "willowaccess", "willowignore", "willowattributes", "willowformats", "willowapi"}},
-	{"Administration", "admin_panel_settings", []string{"willow-verify", "willow-checkpoint", "willow-user", "willow-area"}},
+	{"Administration", "admin_panel_settings", []string{"willow-verify", "willow-checkpoint", "willow-backup", "willow-user", "willow-area"}},
 	{"Server admin", "dns", []string{"willow", "willow-init", "willow-serve"}},
 	{"Interfaces", "api", []string{"willowapi", "willowformats"}},
 }

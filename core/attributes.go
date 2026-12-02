@@ -132,12 +132,38 @@ func (a *Attributes) Lookup(p string) (text int, eol string) {
 	return text, eol
 }
 
-// looksBinary is git's test (and diff.IsBinary's): a NUL byte early on.
+// looksBinary is the test git makes before it converts line endings
+// (convert.c, gather_stats and convert_is_binary), over the whole content: a
+// NUL byte, a carriage return that is not part of a CRLF, or more than one
+// control character for every 128 printable bytes. It is stricter than the
+// test a diff makes (diff.IsBinary, a NUL in the first 8 KiB), because a
+// wrong answer here does not garble a display, it changes the file: a PDF
+// whose first NUL comes late would lose every CRLF in it.
 func looksBinary(b []byte) bool {
-	if len(b) > 8000 {
-		b = b[:8000]
+	var printable, nonprintable int
+	for i := 0; i < len(b); i++ {
+		switch c := b[i]; {
+		case c == '\r':
+			if i+1 >= len(b) || b[i+1] != '\n' {
+				return true
+			}
+			i++
+		case c == '\n':
+		case c == 0:
+			return true
+		case c == '\b' || c == '\t' || c == 0x1b || c == '\f':
+			printable++
+		case c < 32 || c == 127:
+			nonprintable++
+		default:
+			printable++
+		}
 	}
-	return bytes.IndexByte(b, 0) >= 0
+	// A DOS end-of-file mark that ends the file is not counted.
+	if len(b) > 0 && b[len(b)-1] == 0x1a {
+		nonprintable--
+	}
+	return printable>>7 < nonprintable
 }
 
 // Normalised reports whether path p, with content data, is stored with LF

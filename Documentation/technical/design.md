@@ -221,6 +221,9 @@ whose hash covers the previous event's hash. `willow verify` re-checks:
 * the audit chain;
 * every signature hash, its scope hash, and its presence in the audit chain (both ways);
 * that every approved review carries a matching approval signature;
+* every review's program, requester, reviewer and state, every user's site role and active flag, and
+  every comment, against what the audit chain recorded of them, so a row edited or removed
+  in the database itself is noticed although it has no hash of its own;
 * that each signature's program columns match the scope it signed, and that approvals were
   made by the review's assigned reviewer;
 * that every validated program's current program, QC program and dependencies are exactly

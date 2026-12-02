@@ -1002,11 +1002,11 @@ func cmdQC(args []string, server string) error {
 		if c.ws != nil {
 			if local, ok := c.ws.LocalPath(p); ok {
 				if m, tracked := c.ws.Files[local]; tracked {
-					h, err := hashFile(c.ws.Abs(local))
+					same, err := c.ws.Unchanged(local)
 					if err != nil {
 						return err
 					}
-					if h != m.Blob {
+					if !same {
 						return fmt.Errorf("%s has uncommitted changes; commit them before requesting QC", local)
 					}
 					expected = m.Blob
@@ -1244,11 +1244,11 @@ func cmdOutputRecord(args []string) error {
 		if !ok || !tracked {
 			return store.Pin{}, fmt.Errorf("%s is not checked out in this workspace", repo)
 		}
-		h, err := hashFile(ws.Abs(local))
+		same, err := ws.Unchanged(local)
 		if err != nil {
 			return store.Pin{}, err
 		}
-		if h != m.Blob {
+		if !same {
 			return store.Pin{}, fmt.Errorf("%s has uncommitted changes; commit before recording outputs", local)
 		}
 		return store.Pin{Path: repo, Rev: m.Rev, Blob: m.Blob}, nil

@@ -51,8 +51,9 @@ against the policy before it.
 :   The file is text: stored with LF line endings.
 
 `text=auto`
-:   The file is stored with LF line endings if it looks like text (it has no NUL byte in its
-    first 8,000 bytes), and byte for byte otherwise.
+:   The file is stored with LF line endings if all of it looks like text, and byte for byte
+    otherwise. Content is not text if it has a NUL byte, a carriage return that is not part
+    of a CRLF, or more than a few control characters, which is the test git makes.
 
 `-text`, `binary`
 :   Stored byte for byte, never converted.

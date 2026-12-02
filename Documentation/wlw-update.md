@@ -34,7 +34,9 @@ committed until you settle it with [wlw-resolve(1)](/docs/wlw-resolve). The conf
 :   A new server file has the same path as an untracked local file with different content.
 
 Update only deletes a local file when the server confirms that the file is absent at the new
-revision. Files you have lost access to (for example because an area was restricted) are left
+revision. If you removed the file yourself with [wlw-rm(1)](/docs/wlw-rm) and have since
+written a file at its name, that file stays, untracked. Files you have lost access to (for
+example because an area was restricted) are left
 in place, and directories emptied by deletions are cleared away. A revision newer than the
 server's head is refused.
 

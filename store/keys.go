@@ -85,7 +85,7 @@ func (s *Store) SSHKeys(owner *User) ([]SSHKey, error) {
 // AddSSHKey registers a public key (one authorized_keys line) for owner. The
 // actor is the owner, or an administrator.
 func (s *Store) AddSSHKey(actor, owner *User, title, publicKey string) (*SSHKey, error) {
-	pub, comment, err := sshauth.ParsePublicKey(publicKey)
+	pub, comment, err := sshauth.ParseNewPublicKey(publicKey)
 	if err != nil {
 		return nil, core.BadRequest("%s", err.Error())
 	}

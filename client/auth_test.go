@@ -151,7 +151,7 @@ func TestAgentKeyAndRenewal(t *testing.T) {
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
-	rsaKey, _ := rsa.GenerateKey(rand.Reader, 2048)
+	rsaKey, _ := rsa.GenerateKey(rand.Reader, 3072)
 	_, bobKey, _ := ed25519.GenerateKey(rand.Reader)
 	startAgent(t, rsaKey, bobKey)
 	agentRSA, _ := ssh.NewSignerFromKey(rsaKey)

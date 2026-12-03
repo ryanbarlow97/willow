@@ -44,8 +44,14 @@ for a passphrase only when it reaches one; from a script, load such a key into t
 instead. On Windows `wlw` uses the OpenSSH Authentication Agent service when it is running.
 
 The server accepts Ed25519, ECDSA, FIDO security keys (`sk-ssh-ed25519@openssh.com` and
-`sk-ecdsa-sha2-nistp256@openssh.com`, through the agent) and RSA keys of at least 2048 bits.
+`sk-ecdsa-sha2-nistp256@openssh.com`, through the agent) and RSA keys of at least 3072 bits;
+an RSA key of at least 2048 bits that is already registered still signs in.
 When a key is deleted from an account, every `wlw` that used it is signed out.
+
+The server also accepts post-quantum keys: the ML-DSA and Ed25519 pair of OpenSSH 10.6
+(`ssh-keygen -t mldsa44-ed25519`), and plain ML-DSA keys (`ssh-mldsa-44`, `ssh-mldsa-65` and
+`ssh-mldsa-87`). `wlw` cannot read an OpenSSH 10.6 key from its file yet: load it into the
+agent with `ssh-add`.
 
 The server limits the sign-ins in progress from each client address and network. If something on
 your network floods it with sign-ins, `wlw` stops with `cannot sign in to <server>: too many

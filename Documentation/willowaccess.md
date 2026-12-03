@@ -111,7 +111,7 @@ As on a git host, programs sign in with a key and people sign records with a pas
   an API token that lasts 12 hours, then signs in again with the key by itself. The signature
   is bound to the server's host name, which the server checks against its `--public-url`
   ([willow-serve(1)](/docs/willow-serve)). A user can have up to 50 keys: Ed25519, ECDSA, FIDO
-  security keys, or RSA of at least 2048 bits.
+  security keys, post-quantum ML-DSA keys, or RSA of at least 3072 bits.
 - **API tokens**: the API accepts bearer tokens only ([willowapi(7)](/docs/willowapi)). A
   token is a random value of which the server keeps only a hash. It stops working after 12
   hours, or at once when the user's password is reset, the user is deactivated or the key

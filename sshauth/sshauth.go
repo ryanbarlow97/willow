@@ -23,8 +23,13 @@ import (
 // Namespace is the SSHSIG namespace of Willow login signatures.
 const Namespace = "willow-login@v1"
 
-// MinRSABits is the smallest RSA key a server accepts.
-const MinRSABits = 2048
+// MinRSABits is the smallest RSA key a server lets sign in, and
+// MinNewRSABits the smallest it registers: a key registered while the
+// minimum was MinRSABits still signs in.
+const (
+	MinRSABits    = 2048
+	MinNewRSABits = 3072
+)
 
 // message is what the client signs: the host it is talking to and the
 // server's challenge.
@@ -92,8 +97,19 @@ func MarshalPublicKey(pub ssh.PublicKey) string {
 }
 
 // ParsePublicKey parses one authorized_keys line (an id_*.pub file) and
-// checks that a server accepts the key. It returns the key and its comment.
+// checks that a server lets the key sign in. It returns the key and its
+// comment.
 func ParsePublicKey(line string) (ssh.PublicKey, string, error) {
+	return parsePublicKey(line, MinRSABits)
+}
+
+// ParseNewPublicKey is ParsePublicKey for a key that is being registered: an
+// RSA key must have at least MinNewRSABits.
+func ParseNewPublicKey(line string) (ssh.PublicKey, string, error) {
+	return parsePublicKey(line, MinNewRSABits)
+}
+
+func parsePublicKey(line string, minRSABits int) (ssh.PublicKey, string, error) {
 	line = strings.TrimSpace(line)
 	if line == "" {
 		return nil, "", errors.New("paste a public key, such as the contents of ~/.ssh/id_ed25519.pub")
@@ -106,24 +122,30 @@ func ParsePublicKey(line string) (ssh.PublicKey, string, error) {
 	}
 	pub, comment, opts, _, err := ssh.ParseAuthorizedKey([]byte(line))
 	if err != nil {
+		pub, comment, err = parseHybridLine(line)
+	}
+	if err != nil {
 		return nil, "", errors.New("that is not an OpenSSH public key; it should start with ssh-ed25519, ecdsa-sha2-nistp256 or ssh-rsa")
 	}
 	if len(opts) > 0 {
 		return nil, "", errors.New("remove the authorized_keys options before the key type")
 	}
-	if err := Allowed(pub); err != nil {
+	if err := allowed(pub, minRSABits); err != nil {
 		return nil, "", err
 	}
 	return pub, comment, nil
 }
 
-// Allowed reports whether a server accepts a key type: Ed25519, ECDSA, the FIDO
-// security-key variants of both, and RSA of at least MinRSABits. DSA and
-// certificates are refused.
-func Allowed(pub ssh.PublicKey) error {
+// Allowed reports whether a server lets a key sign in: Ed25519, ECDSA, the
+// FIDO security-key variants of both, ML-DSA, OpenSSH's ML-DSA and Ed25519
+// pair, and RSA of at least MinRSABits. DSA and certificates are refused.
+func Allowed(pub ssh.PublicKey) error { return allowed(pub, MinRSABits) }
+
+func allowed(pub ssh.PublicKey, minRSABits int) error {
 	switch pub.Type() {
 	case ssh.KeyAlgoED25519, ssh.KeyAlgoECDSA256, ssh.KeyAlgoECDSA384, ssh.KeyAlgoECDSA521,
-		ssh.KeyAlgoSKED25519, ssh.KeyAlgoSKECDSA256:
+		ssh.KeyAlgoSKED25519, ssh.KeyAlgoSKECDSA256,
+		ssh.KeyAlgoMLDSA44, ssh.KeyAlgoMLDSA65, ssh.KeyAlgoMLDSA87, KeyAlgoMLDSA44Ed25519:
 		return nil
 	case ssh.KeyAlgoRSA:
 		ck, ok := pub.(ssh.CryptoPublicKey)
@@ -137,8 +159,8 @@ func Allowed(pub ssh.PublicKey) error {
 			return errors.New("unreadable RSA key")
 		}
 		rk, ok := ck.CryptoPublicKey().(*rsa.PublicKey)
-		if !ok || rk.N.BitLen() < MinRSABits {
-			return fmt.Errorf("RSA keys must have at least %d bits; an Ed25519 key is better", MinRSABits)
+		if !ok || rk.N.BitLen() < minRSABits {
+			return fmt.Errorf("RSA keys must have at least %d bits", minRSABits)
 		}
 		return nil
 	case ssh.KeyAlgoDSA:
@@ -163,6 +185,10 @@ func KindLabel(t string) string {
 		return "ECDSA security key"
 	case ssh.KeyAlgoRSA:
 		return "RSA"
+	case ssh.KeyAlgoMLDSA44, ssh.KeyAlgoMLDSA65, ssh.KeyAlgoMLDSA87:
+		return "ML-DSA"
+	case KeyAlgoMLDSA44Ed25519:
+		return "ML-DSA and Ed25519"
 	}
 	return t
 }

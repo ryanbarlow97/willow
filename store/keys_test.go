@@ -111,10 +111,23 @@ func TestKeyTypes(t *testing.T) {
 	f := setup(t)
 	small, _ := rsa.GenerateKey(rand.Reader, 1024)
 	ss, _ := ssh.NewSignerFromKey(small)
-	if _, err := f.s.AddSSHKey(f.alice, f.alice, "", pubLine(ss)); err == nil || !strings.Contains(err.Error(), "2048") {
+	if _, err := f.s.AddSSHKey(f.alice, f.alice, "", pubLine(ss)); err == nil || !strings.Contains(err.Error(), "3072") {
 		t.Fatalf("1024-bit RSA: %v", err)
 	}
-	big, _ := rsa.GenerateKey(rand.Reader, 2048)
+	// A 2048-bit key is no longer registered, but one registered while
+	// that was the minimum still signs in.
+	old, _ := rsa.GenerateKey(rand.Reader, 2048)
+	olds, _ := ssh.NewSignerFromKey(old)
+	if _, err := f.s.AddSSHKey(f.alice, f.alice, "", pubLine(olds)); err == nil || !strings.Contains(err.Error(), "3072") {
+		t.Fatalf("2048-bit RSA: %v", err)
+	}
+	if _, err := f.s.addKey(f.alice, f.alice, "old", olds.PublicKey(), "sshkey.add"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := f.sshLogin(olds, "h", "h"); err != nil {
+		t.Fatalf("sign-in with a 2048-bit RSA key registered earlier: %v", err)
+	}
+	big, _ := rsa.GenerateKey(rand.Reader, 3072)
 	bs, _ := ssh.NewSignerFromKey(big)
 	if _, err := f.s.AddSSHKey(f.alice, f.alice, "", pubLine(bs)); err != nil {
 		t.Fatal(err)

@@ -33,6 +33,8 @@ connects to, and Willow accepts only signatures for its public URL, so a server 
 signs in to cannot pass their signature on to this one. Without `--public-url`, `wlw` can
 sign in only through `localhost` (for trying Willow out on one computer), and Willow logs a
 reminder.
+Have the proxy offer the post-quantum key exchange `X25519MLKEM768`, which `wlw` asks for
+first.
 Pass the proxy's address with `--trusted-proxy`, and have the proxy append the client's
 address to `X-Forwarded-For` (with nginx,
 `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`), so failed sign-ins, and `wlw`

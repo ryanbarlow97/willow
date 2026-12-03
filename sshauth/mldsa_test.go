@@ -80,6 +80,9 @@ func TestOpenSSHHybridKey(t *testing.T) {
 	if Verify(pub, "willow.example.com", "test-challenge", &ssh.Signature{Format: sig.Format, Blob: sig.Blob[:mldsa.MLDSA44SignatureSize]}) == nil {
 		t.Fatal("signature verified without its Ed25519 half")
 	}
+	if Verify(pub, "willow.example.com", "test-challenge", &ssh.Signature{Format: sig.Format, Blob: sig.Blob, Rest: []byte{0}}) == nil {
+		t.Fatal("signature verified with bytes after it")
+	}
 	if _, _, err := ParsePublicKey(line[:len(line)/2]); err == nil {
 		t.Fatal("parsed a truncated key")
 	}

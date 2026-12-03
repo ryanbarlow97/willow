@@ -23,11 +23,12 @@ import (
 // Namespace is the SSHSIG namespace of Willow login signatures.
 const Namespace = "willow-login@v1"
 
-// MinRSABits is the smallest RSA key a server registers. A smaller key of at
-// least oldMinRSABits, registered while that was the minimum, still signs in.
+// MinRSABits is the smallest RSA key a server lets sign in, and
+// MinNewRSABits the smallest it registers: a key registered while the
+// minimum was MinRSABits still signs in.
 const (
-	MinRSABits    = 3072
-	oldMinRSABits = 2048
+	MinRSABits    = 2048
+	MinNewRSABits = 3072
 )
 
 // message is what the client signs: the host it is talking to and the
@@ -99,13 +100,13 @@ func MarshalPublicKey(pub ssh.PublicKey) string {
 // checks that a server lets the key sign in. It returns the key and its
 // comment.
 func ParsePublicKey(line string) (ssh.PublicKey, string, error) {
-	return parsePublicKey(line, oldMinRSABits)
+	return parsePublicKey(line, MinRSABits)
 }
 
 // ParseNewPublicKey is ParsePublicKey for a key that is being registered: an
-// RSA key must have at least MinRSABits.
+// RSA key must have at least MinNewRSABits.
 func ParseNewPublicKey(line string) (ssh.PublicKey, string, error) {
-	return parsePublicKey(line, MinRSABits)
+	return parsePublicKey(line, MinNewRSABits)
 }
 
 func parsePublicKey(line string, minRSABits int) (ssh.PublicKey, string, error) {
@@ -137,8 +138,8 @@ func parsePublicKey(line string, minRSABits int) (ssh.PublicKey, string, error) 
 
 // Allowed reports whether a server lets a key sign in: Ed25519, ECDSA, the
 // FIDO security-key variants of both, ML-DSA, OpenSSH's ML-DSA and Ed25519
-// pair, and RSA of at least oldMinRSABits. DSA and certificates are refused.
-func Allowed(pub ssh.PublicKey) error { return allowed(pub, oldMinRSABits) }
+// pair, and RSA of at least MinRSABits. DSA and certificates are refused.
+func Allowed(pub ssh.PublicKey) error { return allowed(pub, MinRSABits) }
 
 func allowed(pub ssh.PublicKey, minRSABits int) error {
 	switch pub.Type() {

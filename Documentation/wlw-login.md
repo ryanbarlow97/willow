@@ -51,7 +51,7 @@ When a key is deleted from an account, every `wlw` that used it is signed out.
 The server also accepts post-quantum keys: the ML-DSA and Ed25519 pair of OpenSSH 10.6
 (`ssh-keygen -t mldsa44-ed25519`), and plain ML-DSA keys (`ssh-mldsa-44`, `ssh-mldsa-65` and
 `ssh-mldsa-87`). `wlw` cannot read an OpenSSH 10.6 key from its file yet: load it into the
-agent with `ssh-add`.
+agent with `ssh-add` and run `wlw login` without `-i`.
 
 The server limits the sign-ins in progress from each client address and network. If something on
 your network floods it with sign-ins, `wlw` stops with `cannot sign in to <server>: too many

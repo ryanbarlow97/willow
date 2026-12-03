@@ -70,7 +70,7 @@ func (k *hybridKey) Marshal() []byte {
 }
 
 func (k *hybridKey) Verify(data []byte, sig *ssh.Signature) error {
-	if sig.Format != KeyAlgoMLDSA44Ed25519 || len(sig.Blob) != mldsa.MLDSA44SignatureSize+ed25519.SignatureSize {
+	if sig.Format != KeyAlgoMLDSA44Ed25519 || len(sig.Blob) != mldsa.MLDSA44SignatureSize+ed25519.SignatureSize || len(sig.Rest) != 0 {
 		return errors.New("not an " + KeyAlgoMLDSA44Ed25519 + " signature")
 	}
 	h := sha512.Sum512(data)

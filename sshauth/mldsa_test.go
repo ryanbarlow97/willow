@@ -56,7 +56,7 @@ func TestOpenSSHHybridKey(t *testing.T) {
 	if fp := ssh.FingerprintSHA256(pub); fp != "SHA256:WnIeaoYTrKZj+qzauTWV8YaA6OTYe/a7RBI+UHeCub4" {
 		t.Fatalf("fingerprint %s", fp)
 	}
-	if got := MarshalPublicKey(pub); got+" test\n" != line {
+	if got := MarshalPublicKey(pub); got+" test" != strings.TrimSpace(line) {
 		t.Fatalf("the key does not marshal to the line it was parsed from:\n%s", got)
 	}
 	if KindLabel(pub.Type()) != "ML-DSA and Ed25519" {

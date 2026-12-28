@@ -23,6 +23,11 @@ import (
 // Namespace is the SSHSIG namespace of Willow login signatures.
 const Namespace = "willow-login@v1"
 
+// KeyAlgoMLDSA44Ed25519 is OpenSSH's post-quantum composite key type
+// (OpenSSH 10.6, `ssh-keygen -t mldsa44-ed25519`), kept as an alias for
+// ssh.KeyAlgoMLDSA44Ed25519.
+const KeyAlgoMLDSA44Ed25519 = ssh.KeyAlgoMLDSA44Ed25519
+
 // MinRSABits is the smallest RSA key a server lets sign in, and
 // MinNewRSABits the smallest it registers: a key registered while the
 // minimum was MinRSABits still signs in.
@@ -70,6 +75,12 @@ func Verify(pub ssh.PublicKey, host, challenge string, sig *ssh.Signature) error
 	}
 	if sig.Format == ssh.KeyAlgoRSA {
 		return errors.New("SHA-1 RSA signatures are not accepted")
+	}
+	// Only FIDO security-key signatures carry trailing fields (flags and
+	// counter) in Rest; golang.org/x/crypto/ssh ignores Rest for all other
+	// key types.
+	if len(sig.Rest) != 0 && pub.Type() != ssh.KeyAlgoSKED25519 && pub.Type() != ssh.KeyAlgoSKECDSA256 {
+		return errors.New("signature has trailing bytes")
 	}
 	return pub.Verify(signedData(message(host, challenge)), sig)
 }
@@ -122,9 +133,6 @@ func parsePublicKey(line string, minRSABits int) (ssh.PublicKey, string, error) 
 	}
 	pub, comment, opts, _, err := ssh.ParseAuthorizedKey([]byte(line))
 	if err != nil {
-		pub, comment, err = parseHybridLine(line)
-	}
-	if err != nil {
 		return nil, "", errors.New("that is not an OpenSSH public key; it should start with ssh-ed25519, ecdsa-sha2-nistp256 or ssh-rsa")
 	}
 	if len(opts) > 0 {
@@ -166,7 +174,7 @@ func allowed(pub ssh.PublicKey, minRSABits int) error {
 	case ssh.KeyAlgoDSA:
 		return errors.New("DSA keys are not accepted; use an Ed25519 key")
 	}
-	if strings.Contains(pub.Type(), "-cert-") {
+	if _, ok := pub.(*ssh.Certificate); ok || strings.Contains(pub.Type(), "-cert-") || strings.HasSuffix(pub.Type(), "-cert") {
 		return errors.New("SSH certificates are not accepted; paste the plain public key")
 	}
 	return fmt.Errorf("%s keys are not accepted; use an Ed25519 key", pub.Type())

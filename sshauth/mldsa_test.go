@@ -5,6 +5,7 @@ import (
 	"crypto/mldsa"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/pem"
 	"os"
 	"strings"
 	"testing"
@@ -110,5 +111,49 @@ func TestMLDSAKey(t *testing.T) {
 	}
 	if Verify(pub, "h", "other", sig) == nil {
 		t.Fatal("signature verified for another challenge")
+	}
+	if Verify(pub, "h", "c", &ssh.Signature{Format: sig.Format, Blob: sig.Blob, Rest: []byte{0}}) == nil {
+		t.Fatal("signature verified with bytes after it")
+	}
+}
+
+// TestCompositeKeyFileAndCert checks that OpenSSH's ssh-mldsa44-ed25519 key
+// files can sign in directly and that composite certificates are refused as
+// certificates.
+func TestCompositeKeyFileAndCert(t *testing.T) {
+	priv, err := ssh.GenerateCompositeKey(KeyAlgoMLDSA44Ed25519)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block, err := ssh.MarshalPrivateKey(priv, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := ssh.ParsePrivateKey(pem.EncodeToMemory(block))
+	if err != nil {
+		t.Fatalf("parse private key: %v", err)
+	}
+	pub, _, err := ParseNewPublicKey(MarshalPublicKey(signer.PublicKey()))
+	if err != nil {
+		t.Fatalf("parse public key: %v", err)
+	}
+	sig, err := Sign(rand.Reader, signer, "h", "c")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := Verify(pub, "h", "c", sig); err != nil {
+		t.Fatal(err)
+	}
+	cert := &ssh.Certificate{
+		Key:             pub,
+		CertType:        ssh.UserCert,
+		ValidPrincipals: []string{"alice"},
+		ValidBefore:     ssh.CertTimeInfinity,
+	}
+	if err := cert.SignCert(rand.Reader, signer); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := ParseNewPublicKey(MarshalPublicKey(cert)); err == nil || !strings.Contains(err.Error(), "certificates are not accepted") {
+		t.Fatalf("composite certificate: %v", err)
 	}
 }

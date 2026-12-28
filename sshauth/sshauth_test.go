@@ -1,8 +1,10 @@
 package sshauth
 
 import (
+	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha256"
 	"net"
 	"testing"
 
@@ -34,5 +36,47 @@ func TestAgentRSAKey(t *testing.T) {
 	}
 	if Verify(signers[0].PublicKey(), "other", "c", sig) == nil {
 		t.Fatal("signature verified for another host")
+	}
+}
+
+// TestSKEd25519Verify keeps FIDO security-key signatures working when Rest
+// carries flags and counter, while still refusing bytes after them.
+func TestSKEd25519Verify(t *testing.T) {
+	pubRaw, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire := ssh.Marshal(struct {
+		Name        string
+		KeyBytes    []byte
+		Application string
+	}{ssh.KeyAlgoSKED25519, pubRaw, "ssh:"})
+	pub, err := ssh.ParsePublicKey(wire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	appHash := sha256.Sum256([]byte("ssh:"))
+	dataHash := sha256.Sum256(signedData(message("h", "c")))
+	payload := ssh.Marshal(struct {
+		AppDigest  []byte `ssh:"rest"`
+		Flags      byte
+		Counter    uint32
+		DataDigest []byte `ssh:"rest"`
+	}{appHash[:], 0x01, 1, dataHash[:]})
+	rest := ssh.Marshal(struct {
+		Flags   byte
+		Counter uint32
+	}{0x01, 1})
+	sig := &ssh.Signature{
+		Format: ssh.KeyAlgoSKED25519,
+		Blob:   ed25519.Sign(priv, payload),
+		Rest:   rest,
+	}
+	if err := Verify(pub, "h", "c", sig); err != nil {
+		t.Fatalf("SK signature refused: %v", err)
+	}
+	bad := &ssh.Signature{Format: sig.Format, Blob: sig.Blob, Rest: append(append([]byte(nil), rest...), 0)}
+	if Verify(pub, "h", "c", bad) == nil {
+		t.Fatal("SK signature verified with trailing bytes after counter")
 	}
 }
